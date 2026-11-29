@@ -94,9 +94,6 @@ class LL_Xtal:
             # recalc maps?
     def update_fc(self):
         # modify st before fc calculation
-        if self.tls is None: # with TLS, anisotropic U of atoms is not free to modify; see overall_scale()
-            b_resid = sigmaa.subtract_common_aniso_from_model(self.st)
-            self.b_aniso += gemmi.SMat33d(*b_resid.elements_pdb()) # needed for target calculation
         d_min = max(self.twin_data.s2_array)**(-0.5) if self.twin_data else self.d_min_max[0]
         sigmaa.update_fc(self.st, fc_labs=self.fc_labs,
                          d_min=d_min, monlib=self.monlib,
@@ -135,22 +132,18 @@ class LL_Xtal:
             else:
                 fc_list = [self.hkldata.df[self.fc_labs].sum(axis=1).to_numpy()]
         self.scaling.set_data(self.hkldata, fc_list, self.is_int, sigma_cutoff=0, twin_data=self.twin_data)
-        self.scaling.scale()
-        self.b_aniso = self.scaling.b_aniso
-        b = self.scaling.b_iso
-        min_b_iso = self.st[0].calculate_b_aniso_range()[0] # actually min of aniso too
+        min_b_model = self.st[0].calculate_b_aniso_range()[0] # actually min of aniso too
         if self.tls is not None: # overall B is added to the residual B of TLS atoms
-            min_b_iso = min(min_b_iso, self.tls.min_residual_b())
-        tmp = min_b_iso + b
-        if tmp < min_b: # perhaps better only adjust b_iso that went too small, but we need to recalculate Fc
-            logger.writeln(" Adjusting overall B to avoid too small value")
-            b += min_b - tmp
-        logger.writeln(" Applying overall B to model: {:.2f}".format(b))
-        if self.tls is not None:
-            self.tls.shift_b(b)
+            min_b_model = min(min_b_model, self.tls.min_residual_b())
+        self.scaling.b_aniso = self.b_aniso
+        self.scaling.scale(b_min=min_b - min_b_model)
+        self.b_aniso = self.scaling.b_aniso
+        logger.writeln(" Applying overall B to model: {:.2f}".format(self.scaling.b_iso))
+        if self.tls is not None: # overall B is added to the residual B of TLS atoms
+            self.tls.shift_b(self.scaling.b_iso)
         else:
-            utils.model.shift_b(self.st[0], b)
-        k_iso = self.hkldata.debye_waller_factors(b_iso=b)
+            utils.model.shift_b(self.st[0], self.scaling.b_iso)
+        k_iso = self.hkldata.debye_waller_factors(b_iso=self.scaling.b_iso)
         self.hkldata.df["k_aniso"] = self.hkldata.debye_waller_factors(b_cart=self.b_aniso)
         if self.use_solvent:
             if self.twin_data:
@@ -172,7 +165,7 @@ class LL_Xtal:
             self.hkldata.df[o_labs] /= self.scaling.k_overall
 
         if self.twin_data:
-            self.twin_data.f_calc[:] *= self.twin_data.debye_waller_factors(b_iso=b)[:,None]
+            self.twin_data.f_calc[:] *= self.twin_data.debye_waller_factors(b_iso=self.scaling.b_iso)[:,None]
         else:
             for lab in self.fc_labs: self.hkldata.df[lab] *= k_iso
             self.hkldata.df["FC"] = self.hkldata.df[self.fc_labs].sum(axis=1)
@@ -192,6 +185,11 @@ class LL_Xtal:
     # _overall_scale()
     
     def overall_scale(self, min_b=0.1):
+        if self.tls is None: # with TLS, anisotropic U of atoms is not free to modify; see below
+            b_resid = sigmaa.subtract_common_aniso_from_model(self.st)
+            if any(b_resid.elements_pdb()):
+                self.b_aniso += gemmi.SMat33d(*b_resid.elements_pdb()) # needed for target calculation
+                self.update_fc()
         self._overall_scale(min_b)
         #for i_bin, idxes in self.hkldata.binned("stat"):
         #    obs = self.hkldata.df["FP"].to_numpy()[idxes]

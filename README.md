@@ -2,7 +2,7 @@
 
 > **This repository is a fork of [Servalcat](https://github.com/keitaroyam/servalcat)**
 > by Keitaro Yamashita and Garib N. Murshudov (upstream: <https://github.com/keitaroyam/servalcat>,
-> documentation: <https://servalcat.readthedocs.io>). It is based on upstream version 0.4.153 and is not
+> documentation: <https://servalcat.readthedocs.io>). It is based on upstream version 0.4.155 and is not
 > affiliated with or endorsed by the upstream authors.
 >
 > `pip install servalcat` and `conda install servalcat` install the **upstream** package, which does *not*
@@ -61,8 +61,9 @@ electron diffraction — and extends it with TLS.
 * **Restart after editing the model** — `prefix_tls.yaml` is written next to the refined model, with residue
   ranges and refined T, L, S, so TLS refinement continues (`--tls_file`) even if Coot or another program
   dropped the TLS records from the model file.
-* **Corrected Fisher information for anisotropic B** — the curvature used for the off-diagonal elements
-  (B12, B13, B23) was three times too large; with the fix, `--adp aniso` converges faster to the same result.
+* **Fisher information for anisotropic B** — this fork first corrected the curvature of the off-diagonal elements
+  (B12, B13, B23), which was three times too large; since the merge of upstream 0.4.155 it uses upstream's own
+  correction (an orientational average over the anisotropic ellipsoid), which also applies to TLS atoms.
 * **Occupancy refinement of alternative conformations, set up automatically** — `--refine_occ` scans the input model
   for conformers and partially occupied atoms and generates the occupancy groups, the constraints and the ADP
   restraint weights that Servalcat needs (`servalcat util occ_groups` writes them to a file instead); see
