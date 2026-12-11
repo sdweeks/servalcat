@@ -73,12 +73,13 @@ electron diffraction — and extends it with TLS.
   and zAngle during the cycles as sparklines (and `PREFIX_summary.png` if matplotlib is installed), the sequence
   alignment if `--seq` was used, the refined occupancies and the output files; the full log still scrolls past as
   before ([details](#summary-at-the-end-of-a-run)).
-* **Linear weight adjustment towards a bond rmsZ target** — `--weight_adjust_mode linear` rescales the weight of the
+* **Faster weight adjustment towards a bond rmsZ target** — `--weight_adjust_mode linear` rescales the weight of the
   experimental data in every cycle in which the bond-length rmsZ is outside `--target_bond_rmsz_range`, by the ratio
   of the nearest range limit to the rmsZ (at most ×0.5 or ×2 per cycle). A narrow target such as `0.25 0.45` at
   medium resolution is reached within a few cycles and the weight then stays constant; the default adjustment only
   makes steps of /1.1 or ×1.3 when the rmsZ is moving away from the range, so from a refined model it rarely
-  reaches such a target ([details](#weight-of-the-experimental-data-and-bond-rmsz-target)).
+  reaches such a target; `--weight_adjust_mode power` uses the square of the ratio (at most ×0.25 or ×4 per cycle)
+  for a still faster approach ([details](#weight-of-the-experimental-data-and-bond-rmsz-target)).
 * **TLS groups from normal modes** — `servalcat util tls_nma` finds domains that move together with an anisotropic or a
   Gaussian elastic network model and writes them as TLS groups, also when a domain is internal or made of several
   stretches or chains ([below](#tls-groups-from-normal-modes-servalcat-util-tls_nma)).
@@ -154,6 +155,7 @@ the bond-length rmsZ into `--target_bond_rmsz_range` (0.5 1.0):
 |---|---|
 | `default` | weight /1.1 when the bond rmsZ is above MAX **and** rising, ×1.3 when below MIN and falling (and /1.1 if it rose by more than half) |
 | `linear` | in every cycle in which the bond rmsZ is outside the range, weight × MAX/rmsZ (or × MIN/rmsZ), at most ×0.5 or ×2 per cycle; each change is written to the log |
+| `power` | as `linear` with the ratio squared: weight × (MAX/rmsZ)² (or × (MIN/rmsZ)²), at most ×0.25 or ×4 per cycle; the fastest, but it overshoots more easily |
 
 The default mode makes small steps only when the rmsZ moves away from the range, so starting from an already
 refined model (rmsZ slowly falling) it may hardly change the weight. To refine to a tighter target, e.g. at
@@ -233,7 +235,7 @@ its help line. The tables below are grouped by topic instead. Defaults are in pa
 | `--ncycle N` | number of cycles (10) |
 | `--weight W` | starting weight of the experimental data against the restraints; higher = looser geometry (automatic, from the resolution) |
 | `--no_weight_adjust`, `--target_bond_rmsz_range MIN MAX` | do not adjust the weight during refinement / the bond rmsZ range that the adjustment aims at (0.5 1.0) |
-| `--weight_adjust_mode {default,linear}` | how the weight is adjusted towards the bond rmsZ range: small steps when the rmsZ moves away from it (`default`), or rescaling by the ratio of range limit to rmsZ in every cycle in which it is outside the range (`linear`) ([details](#weight-of-the-experimental-data-and-bond-rmsz-target)) |
+| `--weight_adjust_mode {default,linear,power}` | how the weight is adjusted towards the bond rmsZ range: small steps when the rmsZ moves away from it (`default`), or rescaling by the ratio of range limit to rmsZ in every cycle in which it is outside the range (`linear`), or by the square of that ratio (`power`) ([details](#weight-of-the-experimental-data-and-bond-rmsz-target)) |
 | `--randomize RMSD` | shake the coordinates by this r.m.s.d. (Å) before refinement |
 | `--bfactor B` | reset all B-factors to this value first |
 | `--fix_xyz` | keep coordinates fixed |

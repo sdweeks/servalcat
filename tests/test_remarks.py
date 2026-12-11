@@ -191,6 +191,22 @@ class TestRefinedModelHeader(unittest.TestCase):
         with self.assertRaises(SystemExit):
             main()
 
+    def test_power_weight_adjustment(self):
+        # the power mode scales the weight by the square of the ratio of the nearest limit to the bond rmsZ,
+        # at most x0.25 or x4 per cycle
+        sys.argv = ["", "refine_xtal", "--model", "start.pdb", "--hklin", "data.mtz", "-s", "xray",
+                    "--labin", "FP,SIGFP,FreeR_flag", "--hydrogen", "no", "--ncycle", "5", "--weight", "0.0001",
+                    "--weight_adjust_mode", "power", "-o", "pw"]
+        main()
+        log = open("pw.log").read()
+        rows = re.findall(r"Weight adjusted \(power\): bond rmsZ= ([0-9.]+) outside \[([0-9.]+), ([0-9.]+)\]; weight x([0-9.]+)", log)
+        self.assertTrue(rows, log[-2000:])
+        for rmsz, lo, hi, fac in map(lambda r: tuple(float(x) for x in r), rows):
+            limit = lo if rmsz < lo else hi
+            want = min(4., max(0.25, (limit / rmsz)**2))
+            self.assertAlmostEqual(fac, want, delta=0.01 * want + 0.002, msg=(rmsz, lo, hi, fac))
+        self.assertIn(4.0, [float(r[3]) for r in rows]) # far below the range: the largest step
+
     def test_header_does_not_depend_on_seq(self):
         # the same REMARK 3 with and without a sequence file
         self.run_xtal("sa")
