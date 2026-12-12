@@ -207,6 +207,23 @@ class TestRefinedModelHeader(unittest.TestCase):
             self.assertAlmostEqual(fac, want, delta=0.01 * want + 0.002, msg=(rmsz, lo, hi, fac))
         self.assertIn(4.0, [float(r[3]) for r in rows]) # far below the range: the largest step
 
+    def test_power_linear_weight_adjustment(self):
+        # power in the first half of the cycles (rounded up), linear in the rest
+        sys.argv = ["", "refine_xtal", "--model", "start.pdb", "--hklin", "data.mtz", "-s", "xray",
+                    "--labin", "FP,SIGFP,FreeR_flag", "--hydrogen", "no", "--ncycle", "6", "--weight", "0.0001",
+                    "--weight_adjust_mode", "power_linear", "-o", "pl"]
+        main()
+        log = open("pl.log").read()
+        # cycles 1-3 are power, 4-6 linear; the adjustment after cycle 3 comes from the third cycle on
+        modes = re.findall(r"Weight adjusted \((power|linear)\)", log)
+        self.assertIn("power", modes, log[-2000:])
+        self.assertIn("linear", modes, log[-2000:])
+        self.assertEqual(modes, sorted(modes, key=lambda m: m == "linear"), modes) # all power before all linear
+        sys.argv = ["", "refine_xtal", "--model", "start.pdb", "--hklin", "data.mtz", "--weight_adjust_mode", "bogus",
+                    "-o", "bad"]
+        with self.assertRaises(SystemExit):
+            main()
+
     def test_header_does_not_depend_on_seq(self):
         # the same REMARK 3 with and without a sequence file
         self.run_xtal("sa")

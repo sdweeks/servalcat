@@ -74,11 +74,12 @@ def add_arguments(parser, after_required=None, hklin_required=True):
          help="Weight of the data term relative to the geometry restraints (higher: looser geometry)")
     _add(g, "--target_bond_rmsz_range", nargs=2, type=float, default=[0.5, 1.], metavar=("MIN", "MAX"),
          help="Bond rmsZ range that the automatic weight adjustment aims for")
-    _add(g, "--weight_adjust_mode", choices=["default", "linear", "power"], default="default",
+    _add(g, "--weight_adjust_mode", choices=["default", "linear", "power", "power_linear"], default="default",
          help="How the weight is adjusted towards --target_bond_rmsz_range. default: /1.1 when the bond rmsZ is "
          "above MAX and rising, x1.3 when below MIN and falling; linear: every cycle that the bond rmsZ is outside "
          "the range, multiply the weight by MAX/rmsZ or MIN/rmsZ (at most x0.5 or x2 per cycle); power: the same with "
-         "the square of this ratio (at most x0.25 or x4 per cycle), for a faster approach")
+         "the square of this ratio (at most x0.25 or x4 per cycle), for a faster approach; power_linear: power in the "
+         "first half of the cycles (rounded up), linear in the rest")
     _add(g, "--hydrogen", default="all", choices=["all", "yes", "no"],
          help="all: add riding hydrogen atoms; yes: use hydrogen atoms if present in the model; "
          "no: remove hydrogen atoms")
