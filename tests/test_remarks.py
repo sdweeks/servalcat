@@ -175,11 +175,12 @@ class TestRefinedModelHeader(unittest.TestCase):
         self.assertIn("RELATIVE TO THE GEOMETRY RESTRAINTS: 3.000", "\n".join(lines))
 
     def test_linear_weight_adjustment(self):
-        # with a very small weight of the data the bond rmsZ is outside the target range at the start; from the third
+        # a target range far above any bond rmsZ of this run, so that every adjustment is the largest step up; from the third
         # cycle on, the linear mode changes the weight by a factor between 0.5 and 2 towards the nearest limit
         sys.argv = ["", "refine_xtal", "--model", "start.pdb", "--hklin", "data.mtz", "-s", "xray",
                     "--labin", "FP,SIGFP,FreeR_flag", "--hydrogen", "no", "--ncycle", "5", "--weight", "0.0001",
-                    "--weight_adjust_mode", "linear", "-o", "lw"]
+                    "--weight_adjust_mode", "linear",
+                    "--target_bond_rmsz_range", "5", "6", "-o", "lw"]
         main()
         log = open("lw.log").read()
         facs = [float(x) for x in re.findall(r"Weight adjusted \(linear\).*weight x([0-9.]+)", log)]
@@ -196,7 +197,8 @@ class TestRefinedModelHeader(unittest.TestCase):
         # at most x0.25 or x4 per cycle
         sys.argv = ["", "refine_xtal", "--model", "start.pdb", "--hklin", "data.mtz", "-s", "xray",
                     "--labin", "FP,SIGFP,FreeR_flag", "--hydrogen", "no", "--ncycle", "5", "--weight", "0.0001",
-                    "--weight_adjust_mode", "power", "-o", "pw"]
+                    "--weight_adjust_mode", "power",
+                    "--target_bond_rmsz_range", "5", "6", "-o", "pw"]
         main()
         log = open("pw.log").read()
         rows = re.findall(r"Weight adjusted \(power\): bond rmsZ= ([0-9.]+) outside \[([0-9.]+), ([0-9.]+)\]; weight x([0-9.]+)", log)
@@ -211,7 +213,8 @@ class TestRefinedModelHeader(unittest.TestCase):
         # power in the first half of the cycles (rounded up), linear in the rest
         sys.argv = ["", "refine_xtal", "--model", "start.pdb", "--hklin", "data.mtz", "-s", "xray",
                     "--labin", "FP,SIGFP,FreeR_flag", "--hydrogen", "no", "--ncycle", "6", "--weight", "0.0001",
-                    "--weight_adjust_mode", "power_linear", "-o", "pl"]
+                    "--weight_adjust_mode", "power_linear",
+                    "--target_bond_rmsz_range", "5", "6", "-o", "pl"]
         main()
         log = open("pl.log").read()
         # cycles 1-3 are power, 4-6 linear; the adjustment after cycle 3 comes from the third cycle on

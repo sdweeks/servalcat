@@ -369,7 +369,7 @@ class TestTlsRefine(unittest.TestCase):
             ll.update_fc()
             grad, hess = self_.gradient(ll)[0]
             g = self_.groups[0]
-            for k, h in ((0, 0.008), (1, 0.008), (2, 0.008), (6, 0.15), (7, 0.15), (8, 0.15)): # T11-T33, L11-L33
+            for k, h in ((0, 0.001), (1, 0.001), (2, 0.001), (6, 0.02), (7, 0.02), (8, 0.02)): # T11-T33, L11-L33
                 p0 = g.p.copy()
                 fs = []
                 for sgn in (1, -1):
@@ -444,7 +444,8 @@ class TestTlsRefine(unittest.TestCase):
             main()
         finally:
             tls.TlsModel.refine = orig
-        self.assertAlmostEqual(result["diag"], 1., delta=0.4)
+        # the Fisher matrix of intensities is larger than the curvature (up to x2 for acentric reflections)
+        self.assertTrue(0.6 < result["diag"] < 2.2, msg=str(result))
         self.assertLess(result["shear"] / result["diag"], 1.8, msg=str(result)) # ~3.2 with the factor 4, ~1.07 with 4/3
 
     def test_tls_synthetic(self):
