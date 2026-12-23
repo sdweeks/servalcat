@@ -62,6 +62,7 @@ class LL_Xtal:
         else:
             self.is_int = is_int
         self.robust_func = robust_func
+        self.tls = None # TlsModel; set when TLS refinement is used
         logger.writeln("will use {} reflections for parameter estimation".format(self.use_in_est))
         logger.writeln("will use {} reflections for refinement".format(self.use_in_target))
 
@@ -134,11 +135,16 @@ class LL_Xtal:
                 fc_list = [self.hkldata.df[self.fc_labs].sum(axis=1).to_numpy()]
         self.scaling.set_data(self.hkldata, fc_list, self.is_int, sigma_cutoff=0, twin_data=self.twin_data)
         min_b_model = self.st[0].calculate_b_aniso_range()[0] # actually min of aniso too
+        if self.tls is not None: # overall B is added to the residual B of TLS atoms
+            min_b_model = min(min_b_model, self.tls.min_residual_b())
         self.scaling.b_aniso = self.b_aniso
         self.scaling.scale(b_min=min_b - min_b_model)
         self.b_aniso = self.scaling.b_aniso
         logger.writeln(" Applying overall B to model: {:.2f}".format(self.scaling.b_iso))
-        clamped = utils.model.shift_b(self.st[0], self.scaling.b_iso, min_b=min_b)
+        if self.tls is not None: # overall B is added to the residual B of TLS atoms
+            clamped = self.tls.shift_b(self.scaling.b_iso, min_b=min_b)
+        else:
+            clamped = utils.model.shift_b(self.st[0], self.scaling.b_iso, min_b=min_b)
         k_iso = self.hkldata.debye_waller_factors(b_iso=self.scaling.b_iso)
         self.hkldata.df["k_aniso"] = self.hkldata.debye_waller_factors(b_cart=self.b_aniso)
         if self.use_solvent:
@@ -196,20 +202,20 @@ class LL_Xtal:
     # _overall_scale()
     
     def overall_scale(self, min_b=0.1):
-        b_resid = sigmaa.subtract_common_aniso_from_model(self.st, min_b=min_b)
-        if any(b_resid.elements_pdb()):
-            if self.scaling.b_aniso is not None:
-                self.scaling.b_aniso += gemmi.SMat33d(*b_resid.elements_pdb())
-            if not self.twin_data and all(cra.atom.aniso.nonzero() for m in self.st for cra in m.all()):
-                k_resid_inv = self.hkldata.debye_waller_factors(
-                    b_cart=gemmi.SMat33d(*(-x for x in b_resid.elements_pdb()))
-                )
-                self.hkldata.df[self.fc_labs[0]] *= k_resid_inv
-                if "FC''" in self.hkldata.df:
-                    self.hkldata.df["FC''"] *= k_resid_inv
-                self.hkldata.df["FC"] = self.hkldata.df[self.fc_labs].sum(axis=1)
-            else:
-                self.update_fc()
+        if self.tls is None: # with TLS, anisotropic U of atoms is not free to modify; see below
+            b_resid = sigmaa.subtract_common_aniso_from_model(self.st, min_b=min_b)
+            if any(b_resid.elements_pdb()):
+                self.b_aniso += gemmi.SMat33d(*b_resid.elements_pdb()) # needed for target calculation
+                if not self.twin_data and all(cra.atom.aniso.nonzero() for m in self.st for cra in m.all()):
+                    k_resid_inv = self.hkldata.debye_waller_factors(
+                        b_cart=gemmi.SMat33d(*(-x for x in b_resid.elements_pdb()))
+                    )
+                    self.hkldata.df[self.fc_labs[0]] *= k_resid_inv
+                    if "FC''" in self.hkldata.df:
+                        self.hkldata.df["FC''"] *= k_resid_inv
+                    self.hkldata.df["FC"] = self.hkldata.df[self.fc_labs].sum(axis=1)
+                else:
+                    self.update_fc()
         self._overall_scale(min_b)
         #for i_bin, idxes in self.hkldata.binned("stat"):
         #    obs = self.hkldata.df["FP"].to_numpy()[idxes]
@@ -220,6 +226,14 @@ class LL_Xtal:
         if self.twin_data:
             estimate_twin_fractions_from_model(self.twin_data, self.hkldata)
             self._overall_scale(min_b)
+        if self.tls is not None: # the common anisotropy of T is degenerate with b_aniso; keep it in b_aniso
+            b_resid = self.tls.subtract_common_aniso()
+            if b_resid is not None:
+                self.b_aniso += b_resid
+                if self.scaling.b_aniso is not None:
+                    self.scaling.b_aniso += b_resid
+                self.hkldata.df["k_aniso"] = self.hkldata.debye_waller_factors(b_cart=self.b_aniso)
+                self.update_fc()
     # overall_scale()
 
     def calc_target(self): # -LL target for MLF or MLI
@@ -265,7 +279,7 @@ class LL_Xtal:
             logger.writeln("R1 is calculated for reflections with I/sigma>2.")
         return ret
 
-    def calc_grad(self, refine_params, specs=None, ns=None):
+    def calc_grad(self, refine_params, specs=None, store=True, ns=None):
         blur = utils.model.determine_blur_for_dencalc(self.st, self.d_min_max[0] / 3) # TODO need more work
         logger.writeln("blur for deriv= {:.2f}".format(blur))
         if self.twin_data:
@@ -367,39 +381,42 @@ class LL_Xtal:
         #asu = dll_dab_den.masked_asu()
         #dll_dab_den.array[:] *= 1 - asu.mask_array # 0 to use
         
-        self.ll = ext.LL(self.st, refine_params, self.mott_bethe, self.addends)
-        self.ll.set_ncs([x.tr for x in self.st.ncs if not x.given])
+        ll = ext.LL(self.st, refine_params, self.mott_bethe, self.addends)
+        ll.set_ncs([x.tr for x in self.st.ncs if not x.given])
         if self.source == "custom":
-            self.ll.calc_grad_custom(dll_dab_den, blur)
+            ll.calc_grad_custom(dll_dab_den, blur)
         elif self.source == "neutron":
-            self.ll.calc_grad_n92(dll_dab_den, blur)
+            ll.calc_grad_n92(dll_dab_den, blur)
         else:
-            self.ll.calc_grad_it92(dll_dab_den, blur)
+            ll.calc_grad_it92(dll_dab_den, blur)
 
         # second derivative
         s_array = numpy.sqrt(self.twin_data.s2_array) if self.twin_data else 1./self.hkldata.d_spacings().to_numpy()
         inc_xbq = (self.fisher == "nondiag_all")
         if self.source == "custom":
-            self.ll.make_fisher_table_diag_direct_custom(s_array, d2ll_dab2)
-            self.ll.fisher_diag_from_table_custom()
-            if self.fisher != "diagonal":
-                self.ll.make_fisher_table_nondiag_custom(s_array, d2ll_dab2, include_x_b_q=inc_xbq)
-                self.ll.fisher_nondiag_from_table_custom(include_x_b_q=inc_xbq, ns=ns)
+            ll.make_fisher_table_diag_direct_custom(s_array, d2ll_dab2)
+            ll.fisher_diag_from_table_custom()
+            if store and self.fisher != "diagonal":
+                ll.make_fisher_table_nondiag_custom(s_array, d2ll_dab2, include_x_b_q=inc_xbq)
+                ll.fisher_nondiag_from_table_custom(include_x_b_q=inc_xbq, ns=ns)
         elif self.source == "neutron":
-            self.ll.make_fisher_table_diag_direct_n92(s_array, d2ll_dab2)
-            self.ll.fisher_diag_from_table_n92()
-            if self.fisher != "diagonal":
-                self.ll.make_fisher_table_nondiag_n92(s_array, d2ll_dab2, include_x_b_q=inc_xbq)
-                self.ll.fisher_nondiag_from_table_n92(include_x_b_q=inc_xbq, ns=ns)
+            ll.make_fisher_table_diag_direct_n92(s_array, d2ll_dab2)
+            ll.fisher_diag_from_table_n92()
+            if store and self.fisher != "diagonal":
+                ll.make_fisher_table_nondiag_n92(s_array, d2ll_dab2, include_x_b_q=inc_xbq)
+                ll.fisher_nondiag_from_table_n92(include_x_b_q=inc_xbq, ns=ns)
         else:
-            self.ll.make_fisher_table_diag_direct_it92(s_array, d2ll_dab2)
-            self.ll.fisher_diag_from_table_it92()
-            if self.fisher != "diagonal":
-                self.ll.make_fisher_table_nondiag_it92(s_array, d2ll_dab2, include_x_b_q=inc_xbq)
-                self.ll.fisher_nondiag_from_table_it92(include_x_b_q=inc_xbq, ns=ns)
-        #json.dump(dict(b=self.ll.table_bs, pp1=self.ll.pp1, bb=self.ll.bb),
+            ll.make_fisher_table_diag_direct_it92(s_array, d2ll_dab2)
+            ll.fisher_diag_from_table_it92()
+            if store and self.fisher != "diagonal":
+                ll.make_fisher_table_nondiag_it92(s_array, d2ll_dab2, include_x_b_q=inc_xbq)
+                ll.fisher_nondiag_from_table_it92(include_x_b_q=inc_xbq, ns=ns)
+        #json.dump(dict(b=ll.table_bs, pp1=ll.pp1, bb=ll.bb),
         #          open("ll_fisher.json", "w"), indent=True)
         #a, (b,c) = ll.fisher_for_coo()
         #json.dump(([float(x) for x in a], ([int(x) for x in b], [int(x) for x in c])), open("fisher.json", "w"))
         if specs is not None:
-            self.ll.spec_correction(specs)
+            ll.spec_correction(specs)
+        if store:
+            self.ll = ll
+        return ll

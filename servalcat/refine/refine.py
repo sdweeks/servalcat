@@ -13,10 +13,9 @@ import gemmi
 import numpy
 import json
 import pandas
-import scipy.sparse
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Dict
+from typing import List, Dict, Optional
 import omegaconf
 import servalcat # for version
 from servalcat.utils import logger
@@ -24,7 +23,6 @@ from servalcat import utils
 from servalcat.refine import exte
 from servalcat.refmac import refmac_keywords
 from servalcat import ext
-from . import cgsolve
 u_to_b = utils.model.u_to_b
 b_to_u = utils.model.b_to_u
 Type = ext.RefineParams.Type
@@ -69,6 +67,13 @@ local_geom_weights:
 local_adpr_weights:
   - sel: ..
     w: 1
+tls:
+  groups:
+    - id: 1
+      selections: [sel_1, sel_2]
+  ncycle: 1
+  enforce_psd: true
+  input_b: auto  # auto, total or residual
 vdw_exclusion:
   selections: []
   pair_selections: []
@@ -128,6 +133,22 @@ class FisherMode(str, Enum):
     nondiag_all = "nondiag_all"
 
 @dataclass
+class TlsGroupItem:
+    id: int
+    selections: List[str] = field(default_factory=list)
+    # optional starting values (as written by Servalcat in prefix_tls.yaml); T, L, S as in the PDB TLS records
+    origin: Optional[List[float]] = field(default=None, metadata={"help": "Origin (x, y, z) in A"})
+    T: Optional[List[float]] = field(default=None, metadata={"help": "T11 T22 T33 T12 T13 T23 in A^2"})
+    L: Optional[List[float]] = field(default=None, metadata={"help": "L11 L22 L33 L12 L13 L23 in deg^2"})
+    S: Optional[List[float]] = field(default=None, metadata={"help": "S11 S12 S13 S21 S22 S23 S31 S32 S33 in A*deg"})
+@dataclass
+class TlsConfig:
+    groups: List[TlsGroupItem] = field(default_factory=list, metadata={"help": "TLS groups; each is a list of gemmi selections"})
+    ncycle: int = field(default=1, metadata={"help": "Number of TLS refinement steps per macro cycle"})
+    input_b: str = field(default="auto", metadata={"help": "auto, total or residual: B-factors in the input model when starting values of T, L, S are given. "
+                                                       "auto: total, unless the model says residual only"})
+    enforce_psd: bool = field(default=True, metadata={"help": "Keep T and L positive semi-definite. If false, only the total U of each atom is required to be positive definite"})
+@dataclass
 class RefineConfig:
     atom_selection: Dict[str, SelectionConfig] = field(
         default_factory=lambda: {
@@ -148,6 +169,7 @@ class RefineConfig:
     geom_weights: RestraintWeights = field(default_factory=RestraintWeights)
     local_geom_weights: List[SelectionAndWeightItem] = field(default_factory=list)
     local_adpr_weights: List[SelectionAndWeightItem] = field(default_factory=list)
+    tls: TlsConfig = field(default_factory=TlsConfig)
     initialisation: Dict[str, Dict[str, float]] = field(
         default_factory=lambda: {
             "adp": {},
@@ -170,6 +192,12 @@ def load_config(yaml_file, args, refmackwds):
         except omegaconf.errors.ValidationError as e:
             raise SystemExit(f"Error while parsing {yaml_file}.\n{e.msg}")
             
+    tls_file = getattr(args, "tls_file", None)
+    if tls_file: # TLS definition written by a previous run (prefix_tls.yaml); replaces refine.tls.groups
+        try:
+            cfg = omegaconf.OmegaConf.merge(cfg, omegaconf.OmegaConf.load(tls_file))
+        except omegaconf.errors.ValidationError as e:
+            raise SystemExit(f"Error while parsing {tls_file}.\n{e.msg}")
     # load from args
     rcfg = cfg.refine
     if getattr(args, "write_trajectory", False):
@@ -782,9 +810,10 @@ class Refine:
     max_shift_occ = 0.5
     max_shift_dfrac = 0.5
 
-    def __init__(self, st, geom, cfg, refine_params, ll=None, unrestrained=False):
+    def __init__(self, st, geom, cfg, refine_params, ll=None, unrestrained=False, tls=None):
         assert geom is not None
         self.st = st # clone()?
+        self.tls = tls # TlsModel (see tls.py)
         self.st_traj = None
         self.params = refine_params
         self.geom = geom
@@ -804,7 +833,7 @@ class Refine:
         if self.cfg.write_trajectory:
             self.st_traj = self.st.clone()
             self.st_traj[-1].num = 0
-        assert self.geom.group_occ.groups or self.params.n_params() > 0
+        assert self.geom.group_occ.groups or self.params.n_params() > 0 or self.tls is not None
     # __init__()
 
     def _build_occ_const_clusters(self):
@@ -987,6 +1016,8 @@ class Refine:
             max_occ = {atom: 1./(len(images)+1) for atom, images, _, _ in self.geom.specs}
         for a in self.params.atoms:
             a.occ = min(max_occ.get(a, 1), max(0, a.occ))
+        if self.tls is not None: # total U = U_tls + residual B (atom.b_iso)
+            self.tls.apply()
         # Copy B of hydrogen from parent
         #if self.h_inherit_parent_adp:
         #    for h in self.geom.parents:
@@ -1286,7 +1317,9 @@ class Refine:
 
     def run_cycles(self, ncycles, weight=1, weight_adjust=False, debug=False,
                    weight_adjust_bond_rmsz_range=(0.5, 1.), stats_json_out=None,
-                   weight_adjust_max_angle_rmsz=1.2):
+                   weight_adjust_mode="default", weight_adjust_max_angle_rmsz=1.2):
+        if weight_adjust_mode not in ("default", "linear", "power", "power_linear"):
+            raise ValueError(f"unknown weight_adjust_mode: {weight_adjust_mode}")
         self.print_weights()
         stats = [{"Ncyc": 0}]
         self.params.ensure_occ_constraints()
@@ -1321,6 +1354,8 @@ class Refine:
         elif callable(weight_adjust_bond_rmsz_range):
             weight_adjust_bond_rmsz_range = weight_adjust_bond_rmsz_range()
         if self.params.is_refined(Type.B):
+            if self.tls is not None:
+                logger.writeln("(B values of TLS atoms are residual B, without the TLS contribution)")
             utils.model.adp_analysis(self.st)
         if stats_json_out:
             write_stats_json_safe(stats, stats_json_out)
@@ -1336,12 +1371,18 @@ class Refine:
                 is_ok, shift_scale, fval = self.run_cycle(weight=weight)
                 stats.append({"Ncyc": len(stats), "shift_scale": shift_scale, "fval": fval, "fval_decreased": is_ok,
                               "weight": weight, **self._last_cycle_stats})
-            elif occ_refine_flag:
+            elif occ_refine_flag or self.tls is not None:
                 stats.append({"Ncyc": len(stats)})
             if occ_refine_flag:
                 stats[-1]["occ_refine"] = self.geom.group_occ.refine(self.ll, ns=self.ns)
                 self.geom.setup_nonbonded(ns=self.ns)
                 self.geom.setup_target()
+            if self.tls is not None and self.ll is not None:
+                # alternating: TLS parameters with atomic parameters fixed
+                stats[-1]["tls_step"] = self.tls.refine(self.ll)
+                stats[-1]["tls"] = self.tls.summary()
+                if i == ncycles - 1:
+                    self.tls.show()
             if debug: utils.fileio.write_model(self.st, "refined_{:02d}".format(i+1), pdb=True)#, cif=True)
             stats[-1]["geom"] = self.geom.show_model_stats(show_outliers=(i==ncycles-1))
             if self.params.occ_group_constraints:
@@ -1376,91 +1417,112 @@ class Refine:
                 utils.model.adp_analysis(self.st)
             if (weight_adjust and self.params.is_refined(Type.X) and not self.unrestrained and self.ll is not None and
                 len(stats) > 2 and "Bond distances, non H" in stats[-1]["geom"]["summary"].index):
-                gsum = stats[-1]["geom"]["summary"]["r.m.s.Z"]
-                gsum0 = stats[-2]["geom"]["summary"]["r.m.s.Z"]
-                rmsz = float(gsum["Bond distances, non H"])
-                rmsz0 = float(gsum0["Bond distances, non H"])
-                w_prev = weight
-                z_low, z_high = float(weight_adjust_bond_rmsz_range[0]), float(weight_adjust_bond_rmsz_range[1])
-                rmsz_ang = None
-                rmsz_ang0 = None
-                if (weight_adjust_max_angle_rmsz is not None and weight_adjust_max_angle_rmsz > 0 and
-                    "Bond angles, non H" in gsum.index and "Bond angles, non H" in gsum0.index):
-                    rmsz_ang = float(gsum["Bond angles, non H"])
-                    rmsz_ang0 = float(gsum0["Bond angles, non H"])
+                if weight_adjust_mode == "default":
+                    gsum = stats[-1]["geom"]["summary"]["r.m.s.Z"]
+                    gsum0 = stats[-2]["geom"]["summary"]["r.m.s.Z"]
+                    rmsz = float(gsum["Bond distances, non H"])
+                    rmsz0 = float(gsum0["Bond distances, non H"])
+                    w_prev = weight
+                    z_low, z_high = float(weight_adjust_bond_rmsz_range[0]), float(weight_adjust_bond_rmsz_range[1])
+                    rmsz_ang = None
+                    rmsz_ang0 = None
+                    if (weight_adjust_max_angle_rmsz is not None and weight_adjust_max_angle_rmsz > 0 and
+                        "Bond angles, non H" in gsum.index and "Bond angles, non H" in gsum0.index):
+                        rmsz_ang = float(gsum["Bond angles, non H"])
+                        rmsz_ang0 = float(gsum0["Bond angles, non H"])
 
-                # Estimate geometry floor / data ceiling from the two-point response to the preceding weight change
-                w_prev_cyc = stats[-2].get("weight")
-                step_scale = float(stats[-1].get("shift_scale", 1.0))
-                if w_prev_cyc is not None and w_prev_cyc > 0 and weight > 0 and step_scale >= 0.25:
-                    eff_exp = min(1.0, step_scale)
-                    if weight < 0.98 * w_prev_cyc:
-                        r_pow = float((weight / w_prev_cyc) ** (0.80 * eff_exp))
-                        if r_pow < 0.995:
-                            num = rmsz * rmsz - r_pow * (rmsz0 * rmsz0)
-                            if num > 0.0:
-                                z_fl = float(numpy.sqrt(num / (1.0 - r_pow)))
-                                z_bond_floor_est = min(z_fl, rmsz, rmsz0)
-                            else:
-                                z_bond_floor_est = 0.0
-                        if rmsz_ang is not None:
-                            r_pow_a = float((weight / w_prev_cyc) ** (0.50 * eff_exp))
-                            if r_pow_a < 0.995:
-                                num_a = rmsz_ang * rmsz_ang - r_pow_a * (rmsz_ang0 * rmsz_ang0)
-                                if num_a > 0.0:
-                                    za_fl = float(numpy.sqrt(num_a / (1.0 - r_pow_a)))
-                                    z_ang_floor_est = min(za_fl, rmsz_ang, rmsz_ang0)
+                    # Estimate geometry floor / data ceiling from the two-point response to the preceding weight change
+                    w_prev_cyc = stats[-2].get("weight")
+                    step_scale = float(stats[-1].get("shift_scale", 1.0))
+                    if w_prev_cyc is not None and w_prev_cyc > 0 and weight > 0 and step_scale >= 0.25:
+                        eff_exp = min(1.0, step_scale)
+                        if weight < 0.98 * w_prev_cyc:
+                            r_pow = float((weight / w_prev_cyc) ** (0.80 * eff_exp))
+                            if r_pow < 0.995:
+                                num = rmsz * rmsz - r_pow * (rmsz0 * rmsz0)
+                                if num > 0.0:
+                                    z_fl = float(numpy.sqrt(num / (1.0 - r_pow)))
+                                    z_bond_floor_est = min(z_fl, rmsz, rmsz0)
                                 else:
-                                    z_ang_floor_est = 0.0
-                    elif weight > 1.02 * w_prev_cyc and rmsz < z_low:
-                        r_up = float((weight / w_prev_cyc) ** (0.08 * eff_exp))
-                        if rmsz <= rmsz0 * r_up:
-                            z_bond_ceil_est = min(z_bond_ceil_est, max(rmsz, rmsz0))
+                                    z_bond_floor_est = 0.0
+                            if rmsz_ang is not None:
+                                r_pow_a = float((weight / w_prev_cyc) ** (0.50 * eff_exp))
+                                if r_pow_a < 0.995:
+                                    num_a = rmsz_ang * rmsz_ang - r_pow_a * (rmsz_ang0 * rmsz_ang0)
+                                    if num_a > 0.0:
+                                        za_fl = float(numpy.sqrt(num_a / (1.0 - r_pow_a)))
+                                        z_ang_floor_est = min(za_fl, rmsz_ang, rmsz_ang0)
+                                    else:
+                                        z_ang_floor_est = 0.0
+                        elif weight > 1.02 * w_prev_cyc and rmsz < z_low:
+                            r_up = float((weight / w_prev_cyc) ** (0.08 * eff_exp))
+                            if rmsz <= rmsz0 * r_up:
+                                z_bond_ceil_est = min(z_bond_ceil_est, max(rmsz, rmsz0))
 
-                z_high_cap = max(2.5, 1.5 * z_high) if z_high > 0 else 0.0
-                z_high_eff = max(z_high, min(z_high_cap, 1.15 * z_bond_floor_est)) if z_high > 0 else 0.0
-                z_low_eff = min(z_low, max(0.05, 0.95 * z_bond_ceil_est))
-                if z_high_eff > 0 and z_low_eff >= z_high_eff:
-                    z_low_eff = max(0.05, 0.75 * z_high_eff)
-                z_mid_eff = 0.5 * (z_low_eff + z_high_eff) if z_high_eff > 0 else z_low_eff
+                    z_high_cap = max(2.5, 1.5 * z_high) if z_high > 0 else 0.0
+                    z_high_eff = max(z_high, min(z_high_cap, 1.15 * z_bond_floor_est)) if z_high > 0 else 0.0
+                    z_low_eff = min(z_low, max(0.05, 0.95 * z_bond_ceil_est))
+                    if z_high_eff > 0 and z_low_eff >= z_high_eff:
+                        z_low_eff = max(0.05, 0.75 * z_high_eff)
+                    z_mid_eff = 0.5 * (z_low_eff + z_high_eff) if z_high_eff > 0 else z_low_eff
 
-                over_ang = 0.0
-                over_ang0 = 0.0
-                if rmsz_ang is not None:
-                    ang_max_base = float(weight_adjust_max_angle_rmsz)
-                    ang_max_eff = max(ang_max_base, min(max(2.5, 1.5 * ang_max_base), 1.15 * z_ang_floor_est))
-                    over_ang = rmsz_ang / ang_max_eff
-                    over_ang0 = rmsz_ang0 / ang_max_eff
+                    over_ang = 0.0
+                    over_ang0 = 0.0
+                    if rmsz_ang is not None:
+                        ang_max_base = float(weight_adjust_max_angle_rmsz)
+                        ang_max_eff = max(ang_max_base, min(max(2.5, 1.5 * ang_max_base), 1.15 * z_ang_floor_est))
+                        over_ang = rmsz_ang / ang_max_eff
+                        over_ang0 = rmsz_ang0 / ang_max_eff
 
-                if (z_high_eff > 0 and rmsz > z_high_eff) or over_ang > 1.0:
-                    # Skip cutting weight if geometry is already relaxing rapidly (>15%/cycle, e.g. from --randomize),
-                    # or if the current cycle barely moved after an immediately preceding weight cut.
-                    recently_cut_stalled = (w_prev_cyc is not None and weight < 0.98 * w_prev_cyc and step_scale < 0.25)
-                    fac = 1.0
-                    if not recently_cut_stalled:
-                        if z_high_eff > 0 and rmsz > z_high_eff and rmsz >= 0.85 * rmsz0:
-                            z_goal_hi = max(0.5 * (z_mid_eff + z_high_eff), 0.5 * (z_bond_floor_est + z_high_eff))
-                            fac = min(fac, float((z_goal_hi / rmsz) ** 1.15))
-                        if over_ang > 1.0 and over_ang >= 0.85 * over_ang0:
-                            fac = min(fac, float((0.95 / over_ang) ** 1.30))
-                    if fac < 1.0:
-                        weight *= float(numpy.clip(fac, 0.50, 1.0 / 1.08))
-                elif rmsz > 1.5 * rmsz0 and (z_high_eff <= 0 or rmsz > z_mid_eff):
-                    weight /= 1.1
-                elif rmsz < z_low_eff and rmsz0 < z_low_eff and over_ang <= 0.90:
-                    recently_up_stalled = (w_prev_cyc is not None and weight > 1.02 * w_prev_cyc and step_scale < 0.25)
-                    if not recently_up_stalled:
-                        z_goal_lo = 0.5 * (z_mid_eff + z_low_eff)
-                        if rmsz * (rmsz / max(rmsz0, 0.05)) < z_goal_lo:
-                            fac = float(numpy.clip((z_goal_lo / max(rmsz, 0.05)) ** 1.15, 1.08, 1.75))
-                            weight *= fac
-                if weight != w_prev:
-                    ang_msg = f", angle_rmsZ= {rmsz_ang:.3f}" if rmsz_ang is not None else ""
-                    floor_msg = f", bond_floor_est= {z_bond_floor_est:.3f}" if z_bond_floor_est > 0 else ""
-                    logger.writeln(
-                        f"Adjusting weight: {w_prev:.4e} -> {weight:.4e} "
-                        f"(bond_rmsZ= {rmsz:.3f}{ang_msg}{floor_msg})"
-                    )
+                    if (z_high_eff > 0 and rmsz > z_high_eff) or over_ang > 1.0:
+                        # Skip cutting weight if geometry is already relaxing rapidly (>15%/cycle, e.g. from --randomize),
+                        # or if the current cycle barely moved after an immediately preceding weight cut.
+                        recently_cut_stalled = (w_prev_cyc is not None and weight < 0.98 * w_prev_cyc and step_scale < 0.25)
+                        fac = 1.0
+                        if not recently_cut_stalled:
+                            if z_high_eff > 0 and rmsz > z_high_eff and rmsz >= 0.85 * rmsz0:
+                                z_goal_hi = max(0.5 * (z_mid_eff + z_high_eff), 0.5 * (z_bond_floor_est + z_high_eff))
+                                fac = min(fac, float((z_goal_hi / rmsz) ** 1.15))
+                            if over_ang > 1.0 and over_ang >= 0.85 * over_ang0:
+                                fac = min(fac, float((0.95 / over_ang) ** 1.30))
+                        if fac < 1.0:
+                            weight *= float(numpy.clip(fac, 0.50, 1.0 / 1.08))
+                    elif rmsz > 1.5 * rmsz0 and (z_high_eff <= 0 or rmsz > z_mid_eff):
+                        weight /= 1.1
+                    elif rmsz < z_low_eff and rmsz0 < z_low_eff and over_ang <= 0.90:
+                        recently_up_stalled = (w_prev_cyc is not None and weight > 1.02 * w_prev_cyc and step_scale < 0.25)
+                        if not recently_up_stalled:
+                            z_goal_lo = 0.5 * (z_mid_eff + z_low_eff)
+                            if rmsz * (rmsz / max(rmsz0, 0.05)) < z_goal_lo:
+                                fac = float(numpy.clip((z_goal_lo / max(rmsz, 0.05)) ** 1.15, 1.08, 1.75))
+                                weight *= fac
+                    if weight != w_prev:
+                        ang_msg = f", angle_rmsZ= {rmsz_ang:.3f}" if rmsz_ang is not None else ""
+                        floor_msg = f", bond_floor_est= {z_bond_floor_est:.3f}" if z_bond_floor_est > 0 else ""
+                        logger.writeln(
+                            f"Adjusting weight: {w_prev:.4e} -> {weight:.4e} "
+                            f"(bond_rmsZ= {rmsz:.3f}{ang_msg}{floor_msg})"
+                        )
+                else: # linear, power, power_linear
+                    rmsz = stats[-1]["geom"]["summary"]["r.m.s.Z"]["Bond distances, non H"]
+                    rmsz0 = stats[-2]["geom"]["summary"]["r.m.s.Z"]["Bond distances, non H"]
+                    mode = weight_adjust_mode
+                    if mode == "power_linear": # power in the first half of the cycles, linear in the rest
+                        mode = "power" if i < (ncycles + 1) // 2 else "linear"
+                    # every cycle that the bond rmsZ is outside the target range, scale the weight by the ratio of
+                    # the nearest range limit to the bond rmsZ (linear: at most x0.5 or x2 per cycle) or by the
+                    # square of this ratio (power: at most x0.25 or x4 per cycle)
+                    k = 2 if mode == "power" else 1
+                    rmsz_min, rmsz_max = weight_adjust_bond_rmsz_range
+                    fac = 1.
+                    if rmsz > rmsz_max:
+                        fac = max(0.5**k, (rmsz_max / rmsz)**k)
+                    elif rmsz < rmsz_min:
+                        fac = min(2.**k, (rmsz_min / rmsz)**k)
+                    if fac != 1.:
+                        weight *= fac
+                        logger.writeln(f"Weight adjusted ({mode}): bond rmsZ= {rmsz:.3f} outside "
+                                       f"[{rmsz_min}, {rmsz_max}]; weight x{fac:.3f} -> {weight:.4f}")
             if self.st_traj is not None:
                 self.st_traj.add_model(self.st[0])
                 self.st_traj[-1].num = len(self.st_traj) - 1
@@ -1563,14 +1625,9 @@ class Refine:
 def update_meta(st, stats, ll=None):
     # TODO write stats. probably geom.reporting.get_summary_table should return with _refine_ls_restr.type names
     # should remove st.mod_residues?
+    from servalcat.refine import remarks
     st.helices.clear()
     st.sheets.clear()
-    raw_remarks = [f'REMARK   3',
-                   f'REMARK   3 REFINEMENT.',
-                   f'REMARK   3   PROGRAM     : SERVALCAT {servalcat.__version__}',
-                   f'REMARK   3   AUTHORS     : YAMASHITA,MURSHUDOV',
-                   f'REMARK   3',
-                   ]
     si = gemmi.SoftwareItem()
     si.classification = gemmi.SoftwareItem.Classification.Refinement
     si.name = "Servalcat"
@@ -1579,40 +1636,28 @@ def update_meta(st, stats, ll=None):
     st.meta.software = [si]
 
     ri = gemmi.RefinementInfo()
+    geom_rows = None
     if "geom" in stats:
+        gs = stats["geom"]["summary"]
         restr_stats = []
-        raw_remarks.append("REMARK   3  RMS DEVIATIONS FROM IDEAL VALUES        COUNT    RMS    WEIGHT")
-        for k, n, l, pl in (("r.m.s.d.", "Bond distances, non H", "s_bond_nonh_d",             "BOND LENGTHS REFINED ATOMS        (A)"),
-                            ("r.m.s.d.", "Bond angles, non H", "s_angle_nonh_deg",             "BOND ANGLES REFINED ATOMS   (DEGREES)"),
-                            ("r.m.s.d.", "Torsion angles, period 1", "s_dihedral_angle_1_deg", "TORSION ANGLES, PERIOD 1    (DEGREES)"),
-                            ("r.m.s.d.", "Torsion angles, period 2", "s_dihedral_angle_2_deg", "TORSION ANGLES, PERIOD 2    (DEGREES)"),
-                            ("r.m.s.d.", "Torsion angles, period 3", "s_dihedral_angle_3_deg", "TORSION ANGLES, PERIOD 3    (DEGREES)"),
-                            ("r.m.s.d.", "Torsion angles, period 6", "s_dihedral_angle_6_deg", "TORSION ANGLES, PERIOD 6    (DEGREES)"),
-                            ("r.m.s.d.", "Chiral centres", "s_chiral_restr",                   "CHIRAL-CENTER RESTRAINTS       (A**3)"),
-                            ("r.m.s.d.", "Planar groups", "s_planes",                          "GENERAL PLANES REFINED ATOMS      (A)"),
-                            ("r.m.s.d.", "VDW nonbonded", "s_nbd",                             ""),
-                            ("r.m.s.d.", "VDW torsion", "s_nbtor",                             ""),
-                            ("r.m.s.d.", "VDW hbond", "s_hbond_nbd",                           ""),
-                            ("r.m.s.d.", "VDW metal", "s_metal_ion",                           ""),
-                            ("r.m.s.d.", "VDW dummy", "s_dummy_nbd",                           ""),
-                            ("r.m.s.d.", "VDW nonbonded, symmetry", "s_symmetry_nbd",          ""),
-                            ("r.m.s.d.", "VDW torsion, symmetry", "s_symmetry_nbtor",          ""),
-                            ("r.m.s.d.", "VDW hbond, symmetry", "s_symmetry_hbond_nbd",        ""),
-                            ("r.m.s.d.", "VDW metal, symmetry", "s_symmetry_metal_ion",        ""),
-                            ("r.m.s.d.", "VDW dummy, symmetry", "s_symmetry_dummy_nbd",        "")):
-            if k in stats["geom"]["summary"] and n in stats["geom"]["summary"][k]:
+        geom_rows = dict(restraints=[], b=[])
+        for name, pl, l in remarks.RESTRAINT_ROWS:
+            if "r.m.s.d." in gs and name in gs["r.m.s.d."]:
                 rr = gemmi.RefinementInfo.Restr(l)
-                rr.dev_ideal = round(stats["geom"]["summary"][k].get(n), 4)
-                rr.count = stats["geom"]["summary"]["N restraints"].get(n)
-                rr.weight = round(stats["geom"]["summary"]["Mn(sigma)"].get(n), 4)
+                rr.dev_ideal = round(gs["r.m.s.d."].get(name), 4)
+                rr.count = gs["N restraints"].get(name)
+                rr.weight = round(gs["Mn(sigma)"].get(name), 4)
                 restr_stats.append(rr)
-                if pl:
-                    raw_remarks.append(f"REMARK   3   {pl}:{rr.count:6d} ;{rr.dev_ideal:6.3f} ;{rr.weight:6.3f}")
+                geom_rows["restraints"].append((pl, (rr.count, rr.dev_ideal, rr.weight)))
+        for name, pl in remarks.B_ROWS:
+            if "r.m.s.d." in gs and name in gs["r.m.s.d."]:
+                geom_rows["b"].append((pl, (gs["N restraints"].get(name), gs["r.m.s.d."][name], gs["Mn(sigma)"][name])))
         ri.restr_stats = restr_stats
-        raw_remarks.append("REMARK   3")
+    counts = remarks.atom_counts(st)
+    mean_b = round(numpy.mean([cra.atom.b_iso for cra in st[0].all()]), 2)
     if ll is not None:
         ri.id = ll.refine_id()
-        ri.mean_b = round(numpy.mean([cra.atom.b_iso for cra in st[0].all()]), 2)
+        ri.mean_b = mean_b
         if ll.b_aniso is not None:
             ri.aniso_b = ll.b_aniso
         for k, kd, nd in (("Rwork", "r_work", 4), ("Rfree", "r_free", 4), ("R", "r_all", 4),
@@ -1651,8 +1696,10 @@ def update_meta(st, stats, ll=None):
         ri.bins = bins
         if ri.rfree_set_count > 0:
             ri.cross_validation_method = "THROUGHOUT"
+        remarks.fill_refinement_info(ri, st, stats, ll, counts, stats.get("Ncyc"))
+        st.resolution = ri.resolution_high # REMARK 2
     st.meta.refinement = [ri]
-    st.raw_remarks = raw_remarks
+    st.raw_remarks = remarks.remark3(st, stats, ll, ri, geom_rows, counts, mean_b)
 # update_meta()
 
 def locate_hydrogen_in_map(st, geom, topo, grid):
