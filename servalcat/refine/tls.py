@@ -268,12 +268,16 @@ class TlsModel:
             logger.writeln(f" TLS: total U of {n_lifted} atoms was lifted to keep it positive definite")
 
     def shift_b(self, delta_b, min_b=0.01):
-        """Add delta_b to all B values of the model; for TLS atoms the residual B is shifted"""
+        """Add delta_b to all B values of the model; for TLS atoms the residual B is shifted.
+        Returns True if any B had to be raised to min_b."""
         saved = [(a, a.b_iso) for a in self.atoms]
-        utils.model.shift_b(self.st[0], delta_b, min_b)
+        clamped = utils.model.shift_b(self.st[0], delta_b, min_b)
         for a, b in saved:
+            if b + delta_b < min_b:
+                clamped = True
             a.b_iso = max(b + delta_b, min_b)
         self.apply()
+        return clamped
 
     def subtract_common_aniso(self):
         """Move the anisotropic part common to all TLS contributions from the T tensors to the overall anisotropic

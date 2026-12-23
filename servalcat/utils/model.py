@@ -974,15 +974,27 @@ def reset_adp(model, bfactor=None, adp_mode="iso"):
 def shift_b(model, delta_b, min_b=0.01):
     delta_u = delta_b * b_to_u
     min_u = min_b * b_to_u
+    clamped = False
     for cra in model.all():
-        cra.atom.b_iso = max(cra.atom.b_iso + delta_b, min_b)
         if cra.atom.aniso.nonzero():
             M = cra.atom.aniso.as_mat33().array
-            v, Q = numpy.linalg.eigh(M)
-            v = numpy.maximum(v + delta_u, min_u)
-            M2 = Q.dot(numpy.diag(v)).dot(Q.T)
-            cra.atom.aniso = gemmi.SMat33f(M2[0,0], M2[1,1], M2[2,2], M2[0,1], M2[0,2], M2[1,2])
+            v = numpy.linalg.eigvalsh(M)
+            if v[0] + delta_u < min_u:
+                clamped = True
+                v_all, Q = numpy.linalg.eigh(M)
+                v_all = numpy.maximum(v_all + delta_u, min_u)
+                M2 = Q.dot(numpy.diag(v_all)).dot(Q.T)
+                cra.atom.aniso = gemmi.SMat33f(M2[0,0], M2[1,1], M2[2,2], M2[0,1], M2[0,2], M2[1,2])
+            elif delta_u != 0.0:
+                cra.atom.aniso = cra.atom.aniso.added_kI(delta_u)
             cra.atom.b_iso = cra.atom.aniso.trace() / 3 * u_to_b
+        else:
+            if cra.atom.b_iso + delta_b < min_b:
+                clamped = True
+                cra.atom.b_iso = min_b
+            else:
+                cra.atom.b_iso += delta_b
+    return clamped
 # shift_b()
 
 def initialize_values(model, params):
@@ -1178,6 +1190,8 @@ def cif2cart_matrix(cell):
 # cif2cart_matrix()
 
 def cx_to_mx(ss): #SmallStructure to Structure
+    if ss.spacegroup is None:
+        raise RuntimeError("Space group could not be determined from symmetry operations or symbol")
     st = gemmi.Structure()
     st.spacegroup_hm = ss.spacegroup.xhm()
     st.cell = ss.cell
@@ -1192,6 +1206,8 @@ def cx_to_mx(ss): #SmallStructure to Structure
         st[-1][-1][-1].add_atom(gemmi.Atom())
         a = st[-1][-1][-1][-1]
         a.name = site.label
+        if 1 <= site.disorder_group <= 26:
+            a.altloc = chr(ord("A") + site.disorder_group - 1)
         a.aniso = gemmi.SMat33f(*site.aniso.transformed_by(cif2cart).elements_pdb())
         a.b_iso = site.u_iso * u_to_b
         #a.charge = ?

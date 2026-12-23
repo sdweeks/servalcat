@@ -76,9 +76,7 @@ electron diffraction — and extends it with TLS.
 * **Faster weight adjustment towards a bond rmsZ target** — `--weight_adjust_mode linear` rescales the weight of the
   experimental data in every cycle in which the bond-length rmsZ is outside `--target_bond_rmsz_range`, by the ratio
   of the nearest range limit to the rmsZ (at most ×0.5 or ×2 per cycle). A narrow target such as `0.25 0.45` at
-  medium resolution is reached within a few cycles and the weight then stays constant; the default adjustment only
-  makes steps of /1.1 or ×1.3 when the rmsZ is moving away from the range, so from a refined model it rarely
-  reaches such a target; `--weight_adjust_mode power` uses the square of the ratio (at most ×0.25 or ×4 per cycle)
+  medium resolution is reached within a few cycles and the weight then stays constant; `--weight_adjust_mode power` uses the square of the ratio (at most ×0.25 or ×4 per cycle)
   for a still faster approach, and `power_linear` uses it for the first half of the cycles only ([details](#weight-of-the-experimental-data-and-bond-rmsz-target)).
 * **TLS groups from normal modes** — `servalcat util tls_nma` finds domains that move together with an anisotropic or a
   Gaussian elastic network model and writes them as TLS groups, also when a domain is internal or made of several
@@ -139,27 +137,28 @@ Output files:
 
 On the small test peptide of this repository (`tests/5e5z`), this command gives Rwork 0.19 / Rfree 0.22 and
 a bond-length r.m.s.d. of 0.017 Å after 10 cycles. The weight of the experimental data against the
-restraints is chosen from the resolution and adjusted during refinement to keep the bond-length rmsZ between
-0.5 and 1.0 (`--weight`, `--no_weight_adjust`, `--target_bond_rmsz_range`, `--weight_adjust_mode`; see
+restraints is chosen from the number of observations per atom and adjusted during refinement towards a
+bond-length rmsZ range that depends on the effective resolution (`--weight`, `--no_weight_adjust`, `--target_bond_rmsz_range`, `--weight_adjust_mode`; see
 [below](#weight-of-the-experimental-data-and-bond-rmsz-target)).
 
 ### Weight of the experimental data and bond rmsZ target
 
 The function minimised is *w* × (−log-likelihood of the data) + (geometry restraints), so `--weight` *w* weights
 the **data**: a higher value gives looser geometry, a lower value tighter geometry. Without `--weight`, the
-starting value is exp(0.9104 × d<sub>min</sub> + 0.2162) (about 6 at 1.8 Å, 8 at 2.05 Å, 11 at 2.4 Å). Unless
+starting value is exp(2.0761 − 0.3820 ln(observations / atoms)), limited to 0.2–25 (about 6 at 2 observations per
+atom, 4 at 5, 3 at 10). Unless
 `--no_weight_adjust` is given, the weight is then adjusted after each cycle (from the third cycle on) to bring
-the bond-length rmsZ into `--target_bond_rmsz_range` (0.5 1.0):
+the bond-length rmsZ into `--target_bond_rmsz_range`. Without that option the range is centred on
+1.25 − 0.30 × (effective d<sub>min</sub>), limited to 0.5–0.9, ± 0.2 (e.g. 0.45–0.85 at 2 Å):
 
 | `--weight_adjust_mode` | Adjustment |
 |---|---|
-| `default` | weight /1.1 when the bond rmsZ is above MAX **and** rising, ×1.3 when below MIN and falling (and /1.1 if it rose by more than half) |
+| `default` | the adjustment of upstream Servalcat: the size of each step follows the distance from the range, the bond-angle rmsZ is limited to about 1.2, and the weight is not cut further when the geometry cannot improve |
 | `linear` | in every cycle in which the bond rmsZ is outside the range, weight × MAX/rmsZ (or × MIN/rmsZ), at most ×0.5 or ×2 per cycle; each change is written to the log |
 | `power` | as `linear` with the ratio squared: weight × (MAX/rmsZ)² (or × (MIN/rmsZ)²), at most ×0.25 or ×4 per cycle; the fastest, but it overshoots more easily |
 | `power_linear` | `power` in the first half of the cycles (rounded up, e.g. cycles 1–5 of 10), `linear` in the rest: a fast approach to the range and then smaller steps; the log shows which of the two made each change |
 
-The default mode makes small steps only when the rmsZ moves away from the range, so starting from an already
-refined model (rmsZ slowly falling) it may hardly change the weight. To refine to a tighter target, e.g. at
+To refine to a tighter target, e.g. at
 around 2 Å resolution:
 
 ```shell
@@ -234,9 +233,9 @@ its help line. The tables below are grouped by topic instead. Defaults are in pa
 | Option | Meaning |
 |---|---|
 | `--ncycle N` | number of cycles (10) |
-| `--weight W` | starting weight of the experimental data against the restraints; higher = looser geometry (automatic, from the resolution) |
-| `--no_weight_adjust`, `--target_bond_rmsz_range MIN MAX` | do not adjust the weight during refinement / the bond rmsZ range that the adjustment aims at (0.5 1.0) |
-| `--weight_adjust_mode {default,linear,power,power_linear}` | how the weight is adjusted towards the bond rmsZ range: small steps when the rmsZ moves away from it (`default`), or rescaling by the ratio of range limit to rmsZ in every cycle in which it is outside the range (`linear`), by the square of that ratio (`power`), or `power` in the first half of the cycles and `linear` in the rest (`power_linear`) ([details](#weight-of-the-experimental-data-and-bond-rmsz-target)) |
+| `--weight W` | starting weight of the experimental data against the restraints; higher = looser geometry (automatic, from the number of observations per atom) |
+| `--no_weight_adjust`, `--target_bond_rmsz_range MIN MAX` | do not adjust the weight during refinement / the bond rmsZ range that the adjustment aims at (from the effective resolution) |
+| `--weight_adjust_mode {default,linear,power,power_linear}` | how the weight is adjusted towards the bond rmsZ range: upstream Servalcat's adjustment (`default`), or rescaling by the ratio of range limit to rmsZ in every cycle in which it is outside the range (`linear`), by the square of that ratio (`power`), or `power` in the first half of the cycles and `linear` in the rest (`power_linear`) ([details](#weight-of-the-experimental-data-and-bond-rmsz-target)) |
 | `--randomize RMSD` | shake the coordinates by this r.m.s.d. (Å) before refinement |
 | `--bfactor B` | reset all B-factors to this value first |
 | `--fix_xyz` | keep coordinates fixed |

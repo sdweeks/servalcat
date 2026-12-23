@@ -14,6 +14,7 @@ import numpy
 import json
 import pandas
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import List, Dict, Optional
 import omegaconf
 import servalcat # for version
@@ -82,6 +83,7 @@ initialisation:
   occ: {}
   dfrac:
     '[H]': 1.0
+fisher: nondiag
 """
 
 @dataclass
@@ -114,7 +116,7 @@ class RestraintWeights:
     tors: RestraintWeightAdaptive = field(default_factory=RestraintWeightAdaptive)
     chir: RestraintWeightAdaptive = field(default_factory=RestraintWeightAdaptive)
     plane: RestraintWeightAdaptive = field(default_factory=RestraintWeightAdaptive)
-    vdw: RestraintWeightAdaptive = field(default_factory=RestraintWeightAdaptive)
+    vdw: RestraintWeightAdaptive = field(default_factory=lambda: RestraintWeightAdaptive(weight=2.0))
     ncs: RestraintWeight = field(default_factory=RestraintWeight)
     stack: RestraintWeight = field(default_factory=RestraintWeight)
 @dataclass
@@ -125,6 +127,11 @@ class PairSelection:
 class VdwExclusion:
     selections: List[str] = field(default_factory=list)
     pair_selections: List[PairSelection] = field(default_factory=list)
+class FisherMode(str, Enum):
+    diagonal = "diagonal"
+    nondiag = "nondiag"
+    nondiag_all = "nondiag_all"
+
 @dataclass
 class TlsGroupItem:
     id: int
@@ -171,6 +178,8 @@ class RefineConfig:
         },
         metadata={"help": ""}
     )
+    fisher: FisherMode = FisherMode.nondiag
+    min_b: float = 0.05
     write_trajectory: bool = False
     exte_files: List[str] = field(default_factory=list)
 
@@ -398,9 +407,9 @@ class Geom:
 
     def setup_target(self):
         self.geom.setup_target(self.params.is_refined(Type.Q))
-    def setup_nonbonded(self):
+    def setup_nonbonded(self, ns=None):
         skip_critical_dist = not self.params.is_refined(Type.X) or self.unrestrained
-        self.geom.setup_nonbonded(skip_critical_dist=skip_critical_dist)
+        self.geom.setup_nonbonded(skip_critical_dist=skip_critical_dist, ns=ns)
         if self.ncslist:
             self.geom.setup_ncsr(self.ncslist)
     def setup_occ_constraint(self, lambda_ini=0., u_ini=100.):
@@ -709,9 +718,9 @@ class GroupOccupancy:
         f = ll.calc_target() - numpy.dot(ls, c) + 0.5 * u * numpy.sum(c**2)
         return f
     
-    def grad(self, x, ll, ls, u):
+    def grad(self, x, ll, ls, u, ns=None):
         c = self.constraint(x)
-        ll.calc_grad(self.params, specs=None)
+        ll.calc_grad(self.params, specs=None, ns=ns)
         #print("grad=", ll.ll.vn)
         #print("diag=", ll.ll.am)
         assert len(ll.ll.vn) == len(ll.ll.am)
@@ -732,7 +741,7 @@ class GroupOccupancy:
 
         return vn, diag
         
-    def refine(self, ll, alpha=1.1):
+    def refine(self, ll, alpha=1.1, ns=None):
         # Refinement of grouped occupancies using augmented Lagrangian
         # f(x) = LL(x) - sum_j (lambda_j c_j(x)) + u/2 sum_j (c_j(x))^2
         # with c_j(x) = 0 constraints
@@ -749,7 +758,7 @@ class GroupOccupancy:
         for cyc in range(self.ncycle):
             ret.append({"Ncyc": cyc+1, "f0": f0})
             logger.writeln("occ_{}_f0= {:.4e}".format(cyc, f0))
-            vn, diag = self.grad(x0, ll, ls, u)
+            vn, diag = self.grad(x0, ll, ls, u, ns=ns)
             #diag0 = diag.copy()
             diag[diag < 1e-6] = 1.
             dx = -vn / diag
@@ -796,6 +805,11 @@ class GroupOccupancy:
 
 
 class Refine:
+    max_shift_xyz = 0.8
+    max_shift_b = 30.0
+    max_shift_occ = 0.5
+    max_shift_dfrac = 0.5
+
     def __init__(self, st, geom, cfg, refine_params, ll=None, unrestrained=False, tls=None):
         assert geom is not None
         self.st = st # clone()?
@@ -804,18 +818,67 @@ class Refine:
         self.params = refine_params
         self.geom = geom
         self.ll = ll
+        self.ns = None
         self.gamma = 0
         self.unrestrained = unrestrained
         self.prev_shift = None
+        self._last_target_parts = (0.0, 0.0)
+        self._last_shift_stats = {}
+        self._last_cycle_stats = {}
         #self.h_inherit_parent_adp = self.params.is_refined(Type.B) and not self.refine_h and self.st[0].has_hydrogen()
         #if self.h_inherit_parent_adp:
         #    self.geom.set_h_parents()
         self.cfg = cfg
+        self._occ_const_clusters = self._build_occ_const_clusters()
         if self.cfg.write_trajectory:
             self.st_traj = self.st.clone()
             self.st_traj[-1].num = 0
         assert self.geom.group_occ.groups or self.params.n_params() > 0 or self.tls is not None
     # __init__()
+
+    def _build_occ_const_clusters(self):
+        if not self.params.is_refined(Type.Q) or not self.params.occ_group_constraints:
+            return []
+        clusters = []
+        if self.cfg is not None and getattr(self.cfg, "occ_group_constraints", None):
+            atp_q = self.params.atom_to_param(Type.Q)
+            group_to_param = {}
+            for occ_gr in self.cfg.occ_groups:
+                p_idx = -1
+                for s in occ_gr.selections:
+                    for _, _, _, atom in iterate_selection(s, self.st):
+                        p = atp_q[atom.serial - 1]
+                        if p >= 0:
+                            p_idx = p
+                            break
+                    if p_idx >= 0:
+                        break
+                if p_idx >= 0:
+                    group_to_param[occ_gr.id] = p_idx
+            adj = {}
+            for con in self.cfg.occ_group_constraints:
+                ps = [group_to_param[gid] for gid in con.ids if gid in group_to_param]
+                for p in ps:
+                    adj.setdefault(p, set()).update(ps)
+            visited = set()
+            for p in adj:
+                if p in visited:
+                    continue
+                comp = []
+                stack = [p]
+                visited.add(p)
+                while stack:
+                    cur = stack.pop()
+                    comp.append(cur)
+                    for nxt in adj[cur]:
+                        if nxt not in visited:
+                            visited.add(nxt)
+                            stack.append(nxt)
+                if len(comp) > 1:
+                    clusters.append(numpy.array(sorted(comp), dtype=int))
+        if not clusters and self.params.n_refined_atoms(Type.Q) > 1:
+            clusters.append(numpy.arange(self.params.n_refined_atoms(Type.Q), dtype=int))
+        return clusters
     
     def print_weights(self): # TODO unfinished
         logger.writeln("Geometry weights")
@@ -834,69 +897,120 @@ class Refine:
             logger.writeln(" Occupancy restraints")
             logger.writeln("  weight: {}".format(self.geom.occr_w))
 
-    def scale_shifts(self, dx, scale):
-        shift_allow_high =  1.0
-        shift_allow_low  = -1.0
-        shift_max_allow_B = 30.0
-        shift_min_allow_B = -30.0
-        shift_max_allow_q = 0.5
-        shift_min_allow_q = -0.5
-        shift_max_allow_d = 0.5
-        shift_min_allow_d = -0.5
-        dx = scale * dx
+    def shift_stats(self, dx):
+        def _fin(v):
+            return float(v) if v is not None and numpy.isfinite(v) else None
+        out = {}
         dxx = dx[self.params.vec_selection(Type.X)]
-        dxb = dx[self.params.vec_selection(Type.B)]
-        dxq = dx[self.params.vec_selection(Type.Q)]
-        dxd = dx[self.params.vec_selection(Type.D)]
         if len(dxx) > 0:
-            logger.writeln("min(dx) = {}".format(numpy.min(dxx)))
-            logger.writeln("max(dx) = {}".format(numpy.max(dxx)))
-            logger.writeln("mean(dx)= {}".format(numpy.mean(dxx)))
-            dxx[dxx > shift_allow_high] = shift_allow_high
-            dxx[dxx < shift_allow_low] = shift_allow_low
-            if self.prev_shift is not None:
-                cc = numpy.corrcoef(self.prev_shift[self.params.vec_selection(Type.X)], dxx)[0,1]
-                logger.writeln(f"cc_prev_dx = {cc}")
+            r = numpy.linalg.norm(dxx.reshape(-1, 3), axis=1)
+            out["rms_dxyz"] = _fin(numpy.sqrt(numpy.mean(r**2)))
+            out["max_dxyz"] = _fin(numpy.max(r))
+        dxb = dx[self.params.vec_selection(Type.B)]
         if len(dxb) > 0:
-            # TODO this is misleading in anisotropic case
-            logger.writeln("min(dB) = {}".format(numpy.min(dxb)))
-            logger.writeln("max(dB) = {}".format(numpy.max(dxb)))
-            logger.writeln("mean(dB)= {}".format(numpy.mean(dxb)))
-            if self.prev_shift is not None:
-                cc = numpy.corrcoef(self.prev_shift[self.params.vec_selection(Type.B)], dxb)[0,1]
-                logger.writeln(f"cc_prev_dB = {cc}")
-            # FIXME we shouldn't apply eigen decomp to dxb
             if self.params.aniso:
-                for i in range(len(dxb)//6):
-                    j = i * 6
-                    a = numpy.array([[dxb[j],   dxb[j+3], dxb[j+4]],
-                                     [dxb[j+3], dxb[j+1], dxb[j+5]],
-                                     [dxb[j+4], dxb[j+5], dxb[j+2]]])
-                    v, Q = numpy.linalg.eigh(a)
-                    v[v > shift_max_allow_B] = shift_max_allow_B
-                    v[v < shift_min_allow_B] = shift_min_allow_B
-                    a = Q.dot(numpy.diag(v)).dot(Q.T)
-                    dxb[j:j+6] = a[0,0], a[1,1], a[2,2], a[0,1], a[0,2], a[1,2]
+                b6 = dxb.reshape(-1, 6)
+                s = numpy.sqrt((b6[:, 0]**2 + b6[:, 1]**2 + b6[:, 2]**2
+                                + 2.0 * (b6[:, 3]**2 + b6[:, 4]**2 + b6[:, 5]**2)) / 3.0)
             else:
-                dxb[dxb > shift_max_allow_B] = shift_max_allow_B
-                dxb[dxb < shift_min_allow_B] = shift_min_allow_B
+                s = numpy.abs(dxb)
+            out["rms_dB"] = _fin(numpy.sqrt(numpy.mean(s**2)))
+            out["max_dB"] = _fin(numpy.max(s))
+        dxq = dx[self.params.vec_selection(Type.Q)]
         if len(dxq) > 0:
-            logger.writeln("min(dq) = {}".format(numpy.min(dxq)))
-            logger.writeln("max(dq) = {}".format(numpy.max(dxq)))
-            logger.writeln("mean(dq)= {}".format(numpy.mean(dxq)))
-            dxq[dxq > shift_max_allow_q] = shift_max_allow_q
-            dxq[dxq < shift_min_allow_q] = shift_min_allow_q
+            q = numpy.abs(dxq)
+            out["rms_docc"] = _fin(numpy.sqrt(numpy.mean(q**2)))
+            out["max_docc"] = _fin(numpy.max(q))
+        dxd = dx[self.params.vec_selection(Type.D)]
         if len(dxd) > 0:
-            logger.writeln("min(dd) = {}".format(numpy.min(dxd)))
-            logger.writeln("max(dd) = {}".format(numpy.max(dxd)))
-            logger.writeln("mean(dd)= {}".format(numpy.mean(dxd)))
-            dxd[dxd > shift_max_allow_d] = shift_max_allow_d
-            dxd[dxd < shift_min_allow_d] = shift_min_allow_d
+            d = numpy.abs(dxd)
+            out["rms_ddfrac"] = _fin(numpy.sqrt(numpy.mean(d**2)))
+            out["max_ddfrac"] = _fin(numpy.max(d))
+        return out
 
+    def scale_shifts(self, dx, scale=1.0):
+        def _fin(v):
+            return float(v) if v is not None and numpy.isfinite(v) else None
+        dx = numpy.array(dx, dtype=numpy.float64, copy=True)
+        raw = self.shift_stats(dx)
+        sstats = {f"{k}_raw": v for k, v in raw.items()}
+
+        dxx = dx[self.params.vec_selection(Type.X)]
+        if len(dxx) > 0:
+            dxx_3 = dxx.reshape(-1, 3)
+            r = numpy.linalg.norm(dxx_3, axis=1)
+            sstats["p99_dxyz_raw"] = _fin(numpy.percentile(r, 99))
+            imax_x = int(numpy.argmax(r))
+            atom_x = self.params.atoms[self.params.param_to_atom(Type.X)[imax_x]]
+            cra_x = self.geom.lookup.get(atom_x)
+            sstats["max_dxyz_atom_b"] = _fin(atom_x.b_iso)
+            sstats["max_dxyz_atom_occ"] = _fin(atom_x.occ)
+            sstats["max_dxyz_is_water"] = bool(cra_x.residue.is_water()) if cra_x is not None else False
+            over = r > self.max_shift_xyz
+            sstats["n_capped_dxyz"] = int(numpy.sum(over))
+            if sstats["n_capped_dxyz"] > 0:
+                dxx_3[over] *= (self.max_shift_xyz / r[over])[:, None]
+
+        dxb = dx[self.params.vec_selection(Type.B)]
+        if len(dxb) > 0:
+            if self.params.aniso:
+                b6 = dxb.reshape(-1, 6)
+                s = numpy.sqrt((b6[:, 0]**2 + b6[:, 1]**2 + b6[:, 2]**2
+                                + 2.0 * (b6[:, 3]**2 + b6[:, 4]**2 + b6[:, 5]**2)) / 3.0)
+                over = s > self.max_shift_b
+                sstats["n_capped_dB"] = int(numpy.sum(over))
+                if sstats["n_capped_dB"] > 0:
+                    b6[over] *= (self.max_shift_b / s[over])[:, None]
+            else:
+                s = numpy.abs(dxb)
+                over = s > self.max_shift_b
+                sstats["n_capped_dB"] = int(numpy.sum(over))
+                if sstats["n_capped_dB"] > 0:
+                    dxb[over] *= self.max_shift_b / s[over]
+            sstats["p99_dB_raw"] = _fin(numpy.percentile(s, 99))
+            imax_b = int(numpy.argmax(s))
+            atom_b = self.params.atoms[self.params.param_to_atom(Type.B)[imax_b]]
+            cra_b = self.geom.lookup.get(atom_b)
+            sstats["max_dB_atom_b"] = _fin(atom_b.b_iso)
+            sstats["max_dB_atom_occ"] = _fin(atom_b.occ)
+            sstats["max_dB_is_water"] = bool(cra_b.residue.is_water()) if cra_b is not None else False
+
+        dxq = dx[self.params.vec_selection(Type.Q)]
+        if len(dxq) > 0:
+            n_cap_q = 0
+            in_cluster = numpy.zeros(len(dxq), dtype=bool)
+            for cl in self._occ_const_clusters:
+                in_cluster[cl] = True
+                q_cl = numpy.abs(dxq[cl])
+                m = float(numpy.max(q_cl))
+                if m > self.max_shift_occ:
+                    n_cap_q += int(numpy.sum(q_cl > self.max_shift_occ))
+                    dxq[cl] *= self.max_shift_occ / m
+            q_rem = numpy.abs(dxq)
+            over = (~in_cluster) & (q_rem > self.max_shift_occ)
+            n_cap_q += int(numpy.sum(over))
+            if numpy.any(over):
+                dxq[over] *= self.max_shift_occ / q_rem[over]
+            sstats["n_capped_docc"] = n_cap_q
+
+        dxd = dx[self.params.vec_selection(Type.D)]
+        if len(dxd) > 0:
+            d = numpy.abs(dxd)
+            over = d > self.max_shift_dfrac
+            sstats["n_capped_ddfrac"] = int(numpy.sum(over))
+            if sstats["n_capped_ddfrac"] > 0:
+                dxd[over] *= self.max_shift_dfrac / d[over]
+
+        if scale != 1.0:
+            dx *= scale
+        self._last_shift_stats = sstats
         return dx
 
+    def update_neighbor_search(self):
+        self.ns = gemmi.NeighborSearch(self.st, 4.).populate()
+
     def set_x(self, x):
-        self.params.set_x(x, min_b=0.5)
+        self.params.set_x(x, min_b=self.cfg.min_b)
         max_occ = {}
         if self.params.is_refined(Type.Q) and self.geom.specs:
             max_occ = {atom: 1./(len(images)+1) for atom, images, _, _ in self.geom.specs}
@@ -913,12 +1027,17 @@ class Refine:
 
         if self.ll is not None:
             self.ll.update_fc()
-        
-        self.geom.setup_nonbonded() # if refine_xyz=False, no need to do it every time
-        self.geom.setup_target()
-        logger.writeln("vdws = {}".format(len(self.geom.geom.vdws)))
-        logger.writeln(f"atoms = {len(self.params.atoms)}")
-        logger.writeln(f"pairs = {self.geom.geom.target.n_pairs()}")
+
+        need_ns = self.ns is None or self.params.is_refined(Type.X)
+        need_nonbonded = need_ns or self.params.is_refined(Type.Q)
+        if need_ns:
+            self.update_neighbor_search()
+        if need_nonbonded:
+            self.geom.setup_nonbonded(ns=self.ns)
+            self.geom.setup_target()
+            logger.writeln("vdws = {}".format(len(self.geom.geom.vdws)))
+            logger.writeln(f"atoms = {len(self.params.atoms)}")
+            logger.writeln(f"pairs = {self.geom.geom.target.n_pairs()}")
 
     def get_x(self):
         return numpy.array(self.params.get_x())
@@ -930,49 +1049,282 @@ class Refine:
             ll = self.ll.calc_target()
             logger.writeln(" ll= {}".format(ll))
             if not target_only:
-                self.ll.calc_grad(self.params, self.geom.geom.specials)
+                if self.ns is None:
+                    self.update_neighbor_search()
+                self.ll.calc_grad(self.params, self.geom.geom.specials, ns=self.ns)
         else:
             ll = 0
 
+        self._last_target_parts = (float(ll), float(geom))
         f =  w * ll + geom
         return f
 
     #@profile
     def run_cycle(self, weight=1):
+        if 0: # test of grad
+            self.ll.update_fc()
+            x0 = self.get_x()
+            f0,ader,_ = self.calc_target(weight)
+            i = 1
+            for e in 1e-1,1e-2,1e-3, 1e-4, 1e-5:
+                x1 = numpy.copy(x0)
+                x1[i] += e
+                self.set_x(x1)
+                self.ll.update_fc()
+                f1,_,_ = self.calc_target(weight, target_only=True)
+                nder = (f1 - f0) / e
+                print("e=", e)
+                print("NUM DER=", nder)
+                print("ANA DER=", ader[i])
+                print("ratio=", nder/ader[i])
+            quit()
+
+        def _fin(v):
+            return float(v) if v is not None and numpy.isfinite(v) else None
+
+        t_t0 = time.perf_counter()
         f0 = self.calc_target(weight)
+        ll0, geom0 = self._last_target_parts
+        t_grad_fisher = time.perf_counter() - t_t0
         x0 = self.get_x()
         logger.writeln("f0= {:.4e}".format(f0))
-        cgsolver = ext.CgSolve(self.geom.geom.target, None if self.ll is None else self.ll.ll)
-        cgsolver.gamma = self.gamma
-        dx = cgsolver.solve(weight, logger, False) # False: no incomplete cholesky (problematic in geometry optimisation)
-        self.gamma = cgsolver.gamma
+        if 0:
+            logger.writeln(f"geom_vec=\n{self.geom.geom.target.vn}")
+            logger.writeln(f"geom_mat=\n{self.geom.geom.target.am_spmat}")
+            logger.writeln(f"  ll_vec=\n{self.ll.ll.vn}")
+            logger.writeln(f"  ll_mat=\n{self.ll.ll.fisher_spmat}")
+        t_cg0 = time.perf_counter()
+        cg_info = {}
+        if 1:
+            cgsolver = ext.CgSolve(self.geom.geom.target, None if self.ll is None else self.ll.ll)
+            cgsolver.gamma = self.gamma
+            dx = cgsolver.solve(weight, logger, False)
+            self.gamma = cgsolver.gamma
+            cg_info = dict(cgsolver.stats)
+        else:
+            logger.writeln("using cgsolve in py")
+            am = self.geom.geom.target.am_spmat
+            vn = numpy.array(self.geom.geom.target.vn)
+            if self.ll is not None:
+                am += self.ll.ll.fisher_spmat * weight
+                vn += numpy.array(self.ll.ll.vn) * weight
+            diag = am.diagonal()
+            diag[diag<=0] = 1.
+            diag = numpy.sqrt(diag)
+            rdiag = 1./diag # sk
+            M = scipy.sparse.diags(rdiag)
+            gamma_in = float(self.gamma)
+            dx, self.gamma = cgsolve.cgsolve_rm(A=am, v=vn, M=M, gamma=self.gamma)
+            cg_info = {"gamma_in": gamma_in, "gamma_out": float(self.gamma)}
+        t_cg = time.perf_counter() - t_cg0
+        f_mode = getattr(self.ll, "fisher", None) if self.ll is not None else None
+        cg_info["fisher_mode"] = f_mode.value if isinstance(f_mode, Enum) else f_mode
+        cg_info["d_max_active"] = float(self.ll.ll.d_max_active) if (self.ll is not None and self.ll.ll is not None) else 0.0
+        cg_info["time_grad_fisher_sec"] = round(t_grad_fisher, 6)
+        cg_info["time_cg_sec"] = round(t_cg, 6)
 
+        if 0: # to check hessian scale
+            with open("minimise_line.dat", "w") as ofs:
+                ofs.write("s f\n")
+                for s in numpy.arange(-2, 2, 0.1):
+                    dx2 = self.scale_shifts(dx, s)
+                    self.set_x(x0 + dx2)
+                    fval = self.calc_target(weight, target_only=True)
+                    ofs.write("{} {}\n".format(s, fval))
+            quit()
+
+        n_vdws_0 = len(self.geom.geom.vdws)
+        grad_geom = numpy.array(self.geom.geom.target.vn, copy=True)
+        grad_ll = weight * numpy.array(self.ll.ll.vn) if self.ll is not None else None
+        grad0 = grad_geom + grad_ll if grad_ll is not None else grad_geom
+
+        dx_arr = numpy.asarray(dx, dtype=numpy.float64)
+        dg0_raw = _fin(-numpy.dot(grad0, dx_arr))
+        dx_capped = self.scale_shifts(dx_arr, 1.0)
+        raw_shift_stats = dict(self._last_shift_stats)
+        dg0_base = -float(numpy.dot(grad0, dx_capped))
+        fallback_uniform_cap = False
+        if dg0_base >= 0.0 and float(numpy.dot(grad0, dx_arr)) > 0.0:
+            fallback_uniform_cap = True
+            ratios = [1.0]
+            for rk, lim in (("max_dxyz_raw", self.max_shift_xyz),
+                            ("max_dB_raw", self.max_shift_b),
+                            ("max_docc_raw", self.max_shift_occ),
+                            ("max_ddfrac_raw", self.max_shift_dfrac)):
+                if raw_shift_stats.get(rk) and raw_shift_stats[rk] > lim:
+                    ratios.append(raw_shift_stats[rk] / lim)
+            dx_capped = dx_arr / max(ratios)
+            dg0_base = -float(numpy.dot(grad0, dx_capped))
+
+        ndx_raw = float(numpy.linalg.norm(dx_arr))
+        ndx_cap = float(numpy.linalg.norm(dx_capped))
+        cos_cap_raw = _fin(numpy.dot(dx_arr, dx_capped) / (ndx_raw * ndx_cap)) if (ndx_raw > 0 and ndx_cap > 0) else None
+        dg0_geom_full = _fin(-numpy.dot(grad_geom, dx_capped))
+        dg0_ll_full = _fin(-numpy.dot(grad_ll, dx_capped)) if grad_ll is not None else None
+        sel_x = self.params.vec_selection(Type.X)
+        sel_b = self.params.vec_selection(Type.B)
+        dg0_dxyz_full = _fin(-numpy.dot(grad0[sel_x], dx_capped[sel_x])) if len(dx_capped[sel_x]) > 0 else None
+        dg0_dB_full = _fin(-numpy.dot(grad0[sel_b], dx_capped[sel_b])) if len(dx_capped[sel_b]) > 0 else None
+
+        t_ls0 = time.perf_counter()
         ret = True # success
-        shift_scale = 1
+        shift_scale = 1.0
+        n_backtrack = 0
+        n_target_evals = 0
+        quad_interp_tried = False
+        quad_interp_accepted = False
+        alpha_q_val = None
+        fq_val = None
+        f1_full = None
+        ll1_full = None
+        geom1_full = None
+        n_vdws_full = None
+        dg0_full = _fin(dg0_base)
+
         for i in range(3):
-            shift_scale = 1/2**i
-            dx2 = self.scale_shifts(dx, shift_scale)
+            shift_scale = 1 / 2**i
+            dx2 = shift_scale * dx_capped
+            dg0 = shift_scale * dg0_base
             self.set_x(x0 - dx2)
             f1 = self.calc_target(weight, target_only=True)
+            ll1, geom1 = self._last_target_parts
+            n_target_evals += 1
+            if i == 0:
+                f1_full = _fin(f1)
+                ll1_full = _fin(ll1)
+                geom1_full = _fin(geom1)
+                n_vdws_full = int(len(self.geom.geom.vdws))
             logger.writeln("f1, {}= {:.4e}".format(i, f1))
-            if f1 < f0: break
+            if i == 0 and self.ll is not None and dg0 < 0 and f1 < f0 and (f1 - f0) > 0.30 * dg0:
+                denom = 2.0 * (f1 - f0 - dg0)
+                if denom > 0:
+                    quad_interp_tried = True
+                    alpha_q = float(numpy.clip(-dg0 / denom, 0.25, 0.75))
+                    alpha_q_val = _fin(alpha_q)
+                    dx_q = alpha_q * dx_capped
+                    self.set_x(x0 - dx_q)
+                    fq = self.calc_target(weight, target_only=True)
+                    ll_q, geom_q = self._last_target_parts
+                    n_target_evals += 1
+                    fq_val = _fin(fq)
+                    logger.writeln("f1, q({:.2f})= {:.4e}".format(alpha_q, fq))
+                    if fq < f1:
+                        quad_interp_accepted = True
+                        shift_scale = alpha_q
+                        dx2 = dx_q
+                        f1 = fq
+                        ll1, geom1 = ll_q, geom_q
+                    else:
+                        self.set_x(x0 - dx2)
+            if f1 < f0:
+                n_backtrack = i
+                break
         else:
             ret = False
+            n_backtrack = 3
             logger.writeln("WARNING: function not minimised")
             #self.set_x(x0) # Refmac accepts it even when function increases
 
-        self.prev_shift = dx
+        cg_info["time_linesearch_sec"] = round(time.perf_counter() - t_ls0, 6)
+        acc_shift_stats = self.shift_stats(dx2)
+        prev_cc_stats = {}
+        if len(dx2[sel_x]) > 0:
+            if self.prev_shift is not None:
+                u, v = self.prev_shift[sel_x], dx2[sel_x]
+                nu, nv = numpy.linalg.norm(u), numpy.linalg.norm(v)
+                prev_cc_stats["cc_prev_dxyz"] = _fin(numpy.dot(u, v) / (nu * nv)) if (nu > 0 and nv > 0) else None
+            else:
+                prev_cc_stats["cc_prev_dxyz"] = None
+        min_b_stats = {}
+        if len(dx2[sel_b]) > 0:
+            def _count_min_b(b_new_vec, min_b=self.cfg.min_b):
+                if self.params.aniso:
+                    b6 = b_new_vec.reshape(-1, 6)
+                    m = numpy.empty((len(b6), 3, 3), dtype=numpy.float64)
+                    m[:, 0, 0], m[:, 1, 1], m[:, 2, 2] = b6[:, 0], b6[:, 1], b6[:, 2]
+                    m[:, 0, 1] = m[:, 1, 0] = b6[:, 3]
+                    m[:, 0, 2] = m[:, 2, 0] = b6[:, 4]
+                    m[:, 1, 2] = m[:, 2, 1] = b6[:, 5]
+                    return int(numpy.sum(numpy.linalg.eigvalsh(m)[:, 0] < min_b))
+                return int(numpy.sum(b_new_vec < min_b))
+            min_b_stats["n_b_hit_min_full"] = _count_min_b(x0[sel_b] - dx_capped[sel_b])
+            min_b_stats["n_b_hit_min"] = _count_min_b(x0[sel_b] - dx2[sel_b])
+            if self.prev_shift is not None:
+                u, v = self.prev_shift[sel_b], dx2[sel_b]
+                if self.params.aniso:
+                    w6 = numpy.tile([1.0, 1.0, 1.0, 2.0, 2.0, 2.0], len(u) // 6)
+                    nu = numpy.sqrt(numpy.sum(w6 * u * u))
+                    nv = numpy.sqrt(numpy.sum(w6 * v * v))
+                    prev_cc_stats["cc_prev_dB"] = _fin(numpy.sum(w6 * u * v) / (nu * nv)) if (nu > 0 and nv > 0) else None
+                else:
+                    nu, nv = numpy.linalg.norm(u), numpy.linalg.norm(v)
+                    prev_cc_stats["cc_prev_dB"] = _fin(numpy.dot(u, v) / (nu * nv)) if (nu > 0 and nv > 0) else None
+            else:
+                prev_cc_stats["cc_prev_dB"] = None
+
+        for tag in ("dxyz", "dB", "docc", "ddfrac"):
+            if f"rms_{tag}" in acc_shift_stats:
+                ncap = raw_shift_stats.get(f"n_capped_{tag}", 0)
+                extra = f" (raw max= {raw_shift_stats[f'max_{tag}_raw']:.4f}, capped= {ncap})" if ncap > 0 else ""
+                logger.writeln(
+                    f"shift {tag:6s}: rms= {acc_shift_stats[f'rms_{tag}']:.4f} "
+                    f"max= {acc_shift_stats[f'max_{tag}']:.4f}{extra}"
+                )
+
+        actual_over_pred_full = (
+            _fin((f1_full - f0) / dg0_full)
+            if (f1_full is not None and dg0_full is not None and dg0_full != 0.0)
+            else None
+        )
+        step_info = {
+            "f0": _fin(f0),
+            "f1_full": f1_full,
+            "fval": _fin(f1),
+            "ll0": _fin(ll0),
+            "ll1_full": ll1_full,
+            "ll1": _fin(ll1),
+            "geom0": _fin(geom0),
+            "geom1_full": geom1_full,
+            "geom1": _fin(geom1),
+            "dg0_raw": dg0_raw,
+            "dg0_full": dg0_full,
+            "dg0_ll_full": dg0_ll_full,
+            "dg0_geom_full": dg0_geom_full,
+            "dg0_dxyz_full": dg0_dxyz_full,
+            "dg0_dB_full": dg0_dB_full,
+            "cos_cap_raw": cos_cap_raw,
+            "fallback_uniform_cap": bool(fallback_uniform_cap),
+            "actual_over_pred_full": actual_over_pred_full,
+            "n_vdws_0": int(n_vdws_0),
+            "n_vdws_full": n_vdws_full,
+            "n_vdws_1": int(len(self.geom.geom.vdws)),
+            "shift_scale": float(shift_scale),
+            "backtracked": bool(shift_scale < 1.0 or not ret),
+            "n_backtrack": int(n_backtrack),
+            "quad_interp_tried": bool(quad_interp_tried),
+            "quad_interp_accepted": bool(quad_interp_accepted),
+            "alpha_q": alpha_q_val,
+            "fq": fq_val,
+            "n_target_evals": int(n_target_evals),
+            **acc_shift_stats,
+            **raw_shift_stats,
+            **min_b_stats,
+            **prev_cc_stats,
+        }
+        self._last_cycle_stats = {"step": step_info, "cg": cg_info}
+        self.prev_shift = dx2
         return ret, shift_scale, f1
 
     def run_cycles(self, ncycles, weight=1, weight_adjust=False, debug=False,
                    weight_adjust_bond_rmsz_range=(0.5, 1.), stats_json_out=None,
-                   weight_adjust_mode="default"):
+                   weight_adjust_mode="default", weight_adjust_max_angle_rmsz=1.2):
         if weight_adjust_mode not in ("default", "linear", "power", "power_linear"):
             raise ValueError(f"unknown weight_adjust_mode: {weight_adjust_mode}")
         self.print_weights()
         stats = [{"Ncyc": 0}]
         self.params.ensure_occ_constraints()
-        self.geom.setup_nonbonded()
+        self.update_neighbor_search()
+        self.geom.setup_nonbonded(ns=self.ns)
         self.geom.setup_target()
         self.geom.setup_occ_constraint(u_ini=self.cfg.occ_group_const_mu)
         logger.writeln("vdws = {}".format(len(self.geom.geom.vdws)))
@@ -987,7 +1339,9 @@ class Refine:
                                       }
         if self.ll is not None:
             self.ll.update_fc()
-            self.ll.overall_scale()
+            self.ll.overall_scale(min_b=self.cfg.min_b)
+            if callable(weight_adjust_bond_rmsz_range):
+                weight_adjust_bond_rmsz_range = weight_adjust_bond_rmsz_range()
             self.ll.update_ml_params()
             self.ll.prepare_target()
             llstats = self.ll.calc_stats(bin_stats=True)
@@ -997,6 +1351,8 @@ class Refine:
             if "twin_alpha" in llstats:
                 stats[-1]["twin_alpha"] = llstats["twin_alpha"]
             show_binstats(llstats["bin_stats"], 0)
+        elif callable(weight_adjust_bond_rmsz_range):
+            weight_adjust_bond_rmsz_range = weight_adjust_bond_rmsz_range()
         if self.params.is_refined(Type.B):
             if self.tls is not None:
                 logger.writeln("(B values of TLS atoms are residual B, without the TLS contribution)")
@@ -1004,6 +1360,9 @@ class Refine:
         if stats_json_out:
             write_stats_json_safe(stats, stats_json_out)
         occ_refine_flag = self.ll is not None and self.geom.group_occ.groups and self.geom.group_occ.ncycle > 0
+        z_bond_floor_est = 0.0
+        z_ang_floor_est = 0.0
+        z_bond_ceil_est = float("inf")
 
         for i in range(ncycles):
             logger.writeln("\n====== CYCLE {:2d} ======\n".format(i+1))
@@ -1011,11 +1370,13 @@ class Refine:
             if self.params.is_refined_any():
                 is_ok, shift_scale, fval = self.run_cycle(weight=weight)
                 stats.append({"Ncyc": len(stats), "shift_scale": shift_scale, "fval": fval, "fval_decreased": is_ok,
-                              "weight": weight})
+                              "weight": weight, **self._last_cycle_stats})
             elif occ_refine_flag or self.tls is not None:
                 stats.append({"Ncyc": len(stats)})
             if occ_refine_flag:
-                stats[-1]["occ_refine"] = self.geom.group_occ.refine(self.ll)
+                stats[-1]["occ_refine"] = self.geom.group_occ.refine(self.ll, ns=self.ns)
+                self.geom.setup_nonbonded(ns=self.ns)
+                self.geom.setup_target()
             if self.tls is not None and self.ll is not None:
                 # alternating: TLS parameters with atomic parameters fixed
                 stats[-1]["tls_step"] = self.tls.refine(self.ll)
@@ -1038,7 +1399,7 @@ class Refine:
             if self.ll is not None:
                 if i == ncycles - 1: # last cycle
                     self.params.ensure_occ_constraints()
-                self.ll.overall_scale()
+                self.ll.overall_scale(min_b=self.cfg.min_b)
                 f0 = self.ll.calc_target()
                 self.ll.update_ml_params()
                 self.ll.prepare_target()
@@ -1056,12 +1417,98 @@ class Refine:
                 utils.model.adp_analysis(self.st)
             if (weight_adjust and self.params.is_refined(Type.X) and not self.unrestrained and self.ll is not None and
                 len(stats) > 2 and "Bond distances, non H" in stats[-1]["geom"]["summary"].index):
-                rmsz = stats[-1]["geom"]["summary"]["r.m.s.Z"]["Bond distances, non H"]
-                rmsz0 = stats[-2]["geom"]["summary"]["r.m.s.Z"]["Bond distances, non H"]
-                mode = weight_adjust_mode
-                if mode == "power_linear": # power in the first half of the cycles, linear in the rest
-                    mode = "power" if i < (ncycles + 1) // 2 else "linear"
-                if mode in ("linear", "power"):
+                if weight_adjust_mode == "default":
+                    gsum = stats[-1]["geom"]["summary"]["r.m.s.Z"]
+                    gsum0 = stats[-2]["geom"]["summary"]["r.m.s.Z"]
+                    rmsz = float(gsum["Bond distances, non H"])
+                    rmsz0 = float(gsum0["Bond distances, non H"])
+                    w_prev = weight
+                    z_low, z_high = float(weight_adjust_bond_rmsz_range[0]), float(weight_adjust_bond_rmsz_range[1])
+                    rmsz_ang = None
+                    rmsz_ang0 = None
+                    if (weight_adjust_max_angle_rmsz is not None and weight_adjust_max_angle_rmsz > 0 and
+                        "Bond angles, non H" in gsum.index and "Bond angles, non H" in gsum0.index):
+                        rmsz_ang = float(gsum["Bond angles, non H"])
+                        rmsz_ang0 = float(gsum0["Bond angles, non H"])
+
+                    # Estimate geometry floor / data ceiling from the two-point response to the preceding weight change
+                    w_prev_cyc = stats[-2].get("weight")
+                    step_scale = float(stats[-1].get("shift_scale", 1.0))
+                    if w_prev_cyc is not None and w_prev_cyc > 0 and weight > 0 and step_scale >= 0.25:
+                        eff_exp = min(1.0, step_scale)
+                        if weight < 0.98 * w_prev_cyc:
+                            r_pow = float((weight / w_prev_cyc) ** (0.80 * eff_exp))
+                            if r_pow < 0.995:
+                                num = rmsz * rmsz - r_pow * (rmsz0 * rmsz0)
+                                if num > 0.0:
+                                    z_fl = float(numpy.sqrt(num / (1.0 - r_pow)))
+                                    z_bond_floor_est = min(z_fl, rmsz, rmsz0)
+                                else:
+                                    z_bond_floor_est = 0.0
+                            if rmsz_ang is not None:
+                                r_pow_a = float((weight / w_prev_cyc) ** (0.50 * eff_exp))
+                                if r_pow_a < 0.995:
+                                    num_a = rmsz_ang * rmsz_ang - r_pow_a * (rmsz_ang0 * rmsz_ang0)
+                                    if num_a > 0.0:
+                                        za_fl = float(numpy.sqrt(num_a / (1.0 - r_pow_a)))
+                                        z_ang_floor_est = min(za_fl, rmsz_ang, rmsz_ang0)
+                                    else:
+                                        z_ang_floor_est = 0.0
+                        elif weight > 1.02 * w_prev_cyc and rmsz < z_low:
+                            r_up = float((weight / w_prev_cyc) ** (0.08 * eff_exp))
+                            if rmsz <= rmsz0 * r_up:
+                                z_bond_ceil_est = min(z_bond_ceil_est, max(rmsz, rmsz0))
+
+                    z_high_cap = max(2.5, 1.5 * z_high) if z_high > 0 else 0.0
+                    z_high_eff = max(z_high, min(z_high_cap, 1.15 * z_bond_floor_est)) if z_high > 0 else 0.0
+                    z_low_eff = min(z_low, max(0.05, 0.95 * z_bond_ceil_est))
+                    if z_high_eff > 0 and z_low_eff >= z_high_eff:
+                        z_low_eff = max(0.05, 0.75 * z_high_eff)
+                    z_mid_eff = 0.5 * (z_low_eff + z_high_eff) if z_high_eff > 0 else z_low_eff
+
+                    over_ang = 0.0
+                    over_ang0 = 0.0
+                    if rmsz_ang is not None:
+                        ang_max_base = float(weight_adjust_max_angle_rmsz)
+                        ang_max_eff = max(ang_max_base, min(max(2.5, 1.5 * ang_max_base), 1.15 * z_ang_floor_est))
+                        over_ang = rmsz_ang / ang_max_eff
+                        over_ang0 = rmsz_ang0 / ang_max_eff
+
+                    if (z_high_eff > 0 and rmsz > z_high_eff) or over_ang > 1.0:
+                        # Skip cutting weight if geometry is already relaxing rapidly (>15%/cycle, e.g. from --randomize),
+                        # or if the current cycle barely moved after an immediately preceding weight cut.
+                        recently_cut_stalled = (w_prev_cyc is not None and weight < 0.98 * w_prev_cyc and step_scale < 0.25)
+                        fac = 1.0
+                        if not recently_cut_stalled:
+                            if z_high_eff > 0 and rmsz > z_high_eff and rmsz >= 0.85 * rmsz0:
+                                z_goal_hi = max(0.5 * (z_mid_eff + z_high_eff), 0.5 * (z_bond_floor_est + z_high_eff))
+                                fac = min(fac, float((z_goal_hi / rmsz) ** 1.15))
+                            if over_ang > 1.0 and over_ang >= 0.85 * over_ang0:
+                                fac = min(fac, float((0.95 / over_ang) ** 1.30))
+                        if fac < 1.0:
+                            weight *= float(numpy.clip(fac, 0.50, 1.0 / 1.08))
+                    elif rmsz > 1.5 * rmsz0 and (z_high_eff <= 0 or rmsz > z_mid_eff):
+                        weight /= 1.1
+                    elif rmsz < z_low_eff and rmsz0 < z_low_eff and over_ang <= 0.90:
+                        recently_up_stalled = (w_prev_cyc is not None and weight > 1.02 * w_prev_cyc and step_scale < 0.25)
+                        if not recently_up_stalled:
+                            z_goal_lo = 0.5 * (z_mid_eff + z_low_eff)
+                            if rmsz * (rmsz / max(rmsz0, 0.05)) < z_goal_lo:
+                                fac = float(numpy.clip((z_goal_lo / max(rmsz, 0.05)) ** 1.15, 1.08, 1.75))
+                                weight *= fac
+                    if weight != w_prev:
+                        ang_msg = f", angle_rmsZ= {rmsz_ang:.3f}" if rmsz_ang is not None else ""
+                        floor_msg = f", bond_floor_est= {z_bond_floor_est:.3f}" if z_bond_floor_est > 0 else ""
+                        logger.writeln(
+                            f"Adjusting weight: {w_prev:.4e} -> {weight:.4e} "
+                            f"(bond_rmsZ= {rmsz:.3f}{ang_msg}{floor_msg})"
+                        )
+                else: # linear, power, power_linear
+                    rmsz = stats[-1]["geom"]["summary"]["r.m.s.Z"]["Bond distances, non H"]
+                    rmsz0 = stats[-2]["geom"]["summary"]["r.m.s.Z"]["Bond distances, non H"]
+                    mode = weight_adjust_mode
+                    if mode == "power_linear": # power in the first half of the cycles, linear in the rest
+                        mode = "power" if i < (ncycles + 1) // 2 else "linear"
                     # every cycle that the bond rmsZ is outside the target range, scale the weight by the ratio of
                     # the nearest range limit to the bond rmsZ (linear: at most x0.5 or x2 per cycle) or by the
                     # square of this ratio (power: at most x0.25 or x4 per cycle)
@@ -1076,12 +1523,6 @@ class Refine:
                         weight *= fac
                         logger.writeln(f"Weight adjusted ({mode}): bond rmsZ= {rmsz:.3f} outside "
                                        f"[{rmsz_min}, {rmsz_max}]; weight x{fac:.3f} -> {weight:.4f}")
-                elif rmsz > weight_adjust_bond_rmsz_range[1] and rmsz > rmsz0:
-                    weight /= 1.1
-                elif rmsz < weight_adjust_bond_rmsz_range[0] and rmsz0 < weight_adjust_bond_rmsz_range[0] and rmsz < rmsz0:
-                    weight *= 1.3
-                elif rmsz > 1.5 * rmsz0:
-                    weight /= 1.1
             if self.st_traj is not None:
                 self.st_traj.add_model(self.st[0])
                 self.st_traj[-1].num = len(self.st_traj) - 1
@@ -1117,7 +1558,8 @@ class Refine:
                                            float_format="{:.4f}".format)
             logger.writeln(lstr)
             
-        data_keys, geom_keys = {}, {} # use dict to preserve order
+        data_keys, geom_keys, shift_keys = {}, {}, {} # use dict to preserve order
+        has_weight = False
         tmp = []
         for d in stats:
             x = {"Ncyc": d["Ncyc"]}
@@ -1132,6 +1574,14 @@ class Refine:
                     if k in d["geom"]["summary"] and n in d["geom"]["summary"][k]:
                         x[l] = d["geom"]["summary"][k].get(n)
                         geom_keys[l] = None
+            if self.ll is not None and "weight" in d:
+                x["weight"] = d["weight"]
+                has_weight = True
+            if "step" in d:
+                for k in ("max_dxyz", "max_dB", "max_docc", "max_ddfrac"):
+                    if k in d["step"]:
+                        x[k] = d["step"][k]
+                        shift_keys[k] = None
             tmp.append(x)
         df = pandas.DataFrame(tmp)
         forplot = []
@@ -1153,6 +1603,17 @@ class Refine:
         z_keys = [x for x in geom_keys if x.startswith("z")]
         if z_keys:
             forplot.append(["Geometry Z", ["Ncyc"] + z_keys])
+        if has_weight:
+            forplot.append(["Weight", ["Ncyc", "weight"]])
+        if "max_dxyz" in shift_keys:
+            forplot.append(["Max xyz shift", ["Ncyc", "max_dxyz"]])
+        if "max_dB" in shift_keys:
+            forplot.append(["Max B shift", ["Ncyc", "max_dB"]])
+        occ_dfrac_keys = [k for k in ("max_docc", "max_ddfrac") if k in shift_keys]
+        if len(occ_dfrac_keys) == 2:
+            forplot.append(["Max occ/dfrac shift", ["Ncyc"] + occ_dfrac_keys])
+        elif occ_dfrac_keys:
+            forplot.append([f"Max {occ_dfrac_keys[0][5:]} shift", ["Ncyc"] + occ_dfrac_keys])
 
         lstr = utils.make_loggraph_str(df, "stats vs cycle", forplot,
                                        float_format="{:.4f}".format)

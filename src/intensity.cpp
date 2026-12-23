@@ -229,7 +229,7 @@ double integ_j(double k, double to, double tf, double sig1, int c, bool l, bool 
 }
 
 double integ_j_ratio(double k_num, double k_den, bool l, double to, double tf, double sig1, int c, double root_den,
-                     bool use_exp2, double h=0.5, int N=200, double ewmax=20., bool use_shortcut=true) {
+                     bool use_exp2, double h=0.5, int N=200, double ewmax=20., bool use_shortcut=false) {
   // factor of sig^{k_num - k_den} is needed, which should be done outside.
   if (std::isnan(to) || sig1 <= 0) return NAN;
   const double z = use_exp2 ? 2 * k_den + 2 : 2 * k_den + 1;
@@ -350,8 +350,8 @@ struct IntensityIntegrator {
       const double det = std::sqrt(0.5 * x_plus_sqrt_xsq_plus_y(to, 2 * (2 * k_den + 1)));
       const bool use_exp2 = det < exp2_threshold;
       const double root_den = find_root(k_den, to, tf, sig1, c_(i), det, false, use_exp2);
-      double j_ratio_1 = integ_j_ratio(k_den + 1.0, k_den, false, to, tf, sig1, c_(i), root_den, use_exp2, h, N, ewmax, !for_DS);
-      const double j_ratio_2 = integ_j_ratio(k_den + 0.5, k_den, true, to, tf, sig1, c_(i), root_den, use_exp2, h, N, ewmax, !for_DS) * sqrt_sigIo / k_ani_(i);
+      double j_ratio_1 = integ_j_ratio(k_den + 1.0, k_den, false, to, tf, sig1, c_(i), root_den, use_exp2, h, N, ewmax);
+      const double j_ratio_2 = integ_j_ratio(k_den + 0.5, k_den, true, to, tf, sig1, c_(i), root_den, use_exp2, h, N, ewmax) * sqrt_sigIo / k_ani_(i);
       if (for_DS) {
         j_ratio_1 *= sigIo_(i) / sq(k_ani_(i));
         const double tmp = ll_int_der1_D(S, Fc_abs, c_(i), eps_(i), j_ratio_2);
@@ -413,9 +413,9 @@ struct IntensityIntegrator {
       const bool use_exp2 = det < exp2_threshold;
       const double root_den = find_root(k_den, to, tf, sig1, c_(i), det, false, use_exp2);
       const double j_ratio_1 = integ_j_ratio(k_den + 1.0, k_den, false, to, tf, sig1, c_(i),
-                                             root_den, use_exp2, h, N, ewmax, false) * sigIo_(i) / sq(k_ani_(i));
+                                             root_den, use_exp2, h, N, ewmax) * sigIo_(i) / sq(k_ani_(i));
       const double j_ratio_2 = integ_j_ratio(k_den + 0.5, k_den, true, to, tf, sig1, c_(i),
-                                             root_den, use_exp2, h, N, ewmax, false) * sqrt_sigIo / k_ani_(i);
+                                             root_den, use_exp2, h, N, ewmax) * sqrt_sigIo / k_ani_(i);
       const double tmp = ll_int_der1_D(S, Fc_abs, c_(i), eps_(i), j_ratio_2);
       if (c_(i) == 1) // acentrics
         ret += w_(i) * (sq(Fc_abs) + j_ratio_1 / c_(i) - (3-c_(i)) * Fc_abs * j_ratio_2) / eps_(i);
@@ -460,11 +460,104 @@ struct IntensityIntegrator {
       const double det = std::sqrt(0.5 * x_plus_sqrt_xsq_plus_y(to, 2 * (2 * k_den + 1)));
       const bool use_exp2 = det < exp2_threshold;
       const double root_den = find_root(k_den, to, tf, sig1, c_(i), det, false, use_exp2);
-      auto f = use_exp2 ? f1_exp2_der1 : f1_orig2_der1;
       const double j_ratio = integ_j_ratio(k_den + 0.5, k_den, true, to, tf, sig1, c_(i), root_den, use_exp2, h, N, ewmax) * sqrt_sigIo / k_ani_(i);
       ptr[i] = (3 - c_(i)) * (Fc_abs_(i) - j_ratio) / eps_(i) / S_(i);
     }
     return ret;
+  }
+
+  static double ll_expected_der2_fc_pade(double Fc_abs, double Seps, double k_ani, double sigIo, int c) {
+    if (!(Fc_abs > 0.0) || !(Seps > 0.0) || !(k_ani > 0.0))
+      return 0.0;
+    double base = 0.0;
+    double tau = 0.0;
+    if (k_ani >= 1.0) {
+      const double sig_iso = sigIo / sq(k_ani);
+      const double denom = c * Seps * (2.0 * sq(Fc_abs) + Seps) + sq(sig_iso);
+      if (denom > 0.0)
+        base = 4.0 * sq(Fc_abs) / denom;
+      if (!std::isfinite(base))
+        base = 2.0 / (c * Seps);
+      tau = sig_iso / Seps;
+    } else {
+      const double kani2 = sq(k_ani);
+      const double fc_k = k_ani * Fc_abs;
+      const double seps_k2 = kani2 * Seps;
+      const double denom = c * seps_k2 * (2.0 * sq(fc_k) + seps_k2) + sq(sigIo);
+      if (denom > 0.0)
+        base = 4.0 * sq(kani2 * Fc_abs) / denom;
+      tau = seps_k2 > 0.0 ? (sigIo / seps_k2) : INFINITY;
+    }
+    if (base <= 0.0)
+      return 0.0;
+
+    const double x = sq(Fc_abs) / Seps;
+    double corr = 0.0;
+    if (x < 1e8 && tau < 1e4) {
+      const double s = sq(tau);
+      const double t3 = s * tau;
+      const double t5 = s * t3;
+      if (c == 1) {
+        constexpr double b1 = 0.022924, b2 = 0.322610, a1 = 0.25 * b2;
+        constexpr double d1 = 0.382795, d2 = 0.138398, a2 = 2.0 * d2;
+        constexpr double e1 = 8.633879;
+        corr = (a1 * x + a2 * t3) / (1.0 + b1 * x + b2 * sq(x) + d1 * t3 + d2 * t5 + e1 * x * s);
+      } else {
+        constexpr double b2 = 0.242666, a1 = 0.50 * b2;
+        constexpr double d1 = 0.080784, d2 = 0.015995, a2 = 8.0 * d2;
+        constexpr double e1 = 2.984594;
+        corr = (a1 * x + a2 * t3) / (1.0 + b2 * sq(x) + d1 * t3 + d2 * t5 + e1 * x * s);
+      }
+    }
+    return base * (1.0 + corr);
+  }
+
+  nb::tuple
+  ll_int_der12_fc_py(np_array<const double> Io, np_array<const double> sigIo, np_array<const double> k_ani,
+                     np_array<const double> S, np_array<const double> Fc_abs,
+                     np_array<const int> c, np_array<const int> eps) const {
+    auto Io_ = Io.view();
+    auto sigIo_ = sigIo.view();
+    auto k_ani_ = k_ani.view();
+    auto S_ = S.view();
+    auto Fc_abs_ = Fc_abs.view();
+    auto c_ = c.view();
+    auto eps_ = eps.view();
+    const size_t len = Io_.shape(0);
+    if (len != sigIo_.shape(0) || len != k_ani_.shape(0) || len != S_.shape(0) || len != Fc_abs_.shape(0) || len != c_.shape(0)
+        || len != eps_.shape(0))
+      throw std::runtime_error("ll_int_der12_fc: shape mismatch");
+
+    auto ret1 = make_numpy_array<double>({len});
+    auto ret2 = make_numpy_array<double>({len});
+    double* ptr1 = ret1.data();
+    double* ptr2 = ret2.data();
+    for (size_t i = 0; i < len; ++i) {
+      if (std::isnan(Io_(i)) || S_(i) <= 0) {
+        ptr1[i] = NAN;
+        ptr2[i] = NAN;
+        continue;
+      }
+      const double Seps = S_(i) * eps_(i);
+      const double k_ani_i = k_ani_(i);
+      const double sigIo_i = sigIo_(i);
+      const double Fc_i = Fc_abs_(i);
+      const int c_i = c_(i);
+      const double to = Io_(i) / sigIo_i - sigIo_i / c_i / sq(k_ani_i) / Seps;
+      const double sqrt_sigIo = std::sqrt(sigIo_i);
+      const double tf = k_ani_i * Fc_i / sqrt_sigIo;
+      const double sig1 = sq(k_ani_i) * Seps / sigIo_i;
+      if (sig1 < 0)
+        printf("ERROR2: negative sig1= %f k_ani= %f S= %f eps= %d sigIo= %f\n", sig1, k_ani_i, S_(i), eps_(i), sigIo_i);
+      const double k_den = c_i == 1 ? 0. : -0.5;
+      const double det = std::sqrt(0.5 * x_plus_sqrt_xsq_plus_y(to, 2 * (2 * k_den + 1)));
+      const bool use_exp2 = det < exp2_threshold;
+      const double root_den = find_root(k_den, to, tf, sig1, c_i, det, false, use_exp2);
+      const double j_ratio_2 = integ_j_ratio(k_den + 0.5, k_den, true, to, tf, sig1, c_i, root_den, use_exp2, h, N, ewmax) * sqrt_sigIo / k_ani_i;
+      ptr1[i] = (3 - c_i) * (Fc_i - j_ratio_2) / Seps;
+      ptr2[i] = ll_expected_der2_fc_pade(Fc_i, Seps, k_ani_i, sigIo_i, c_i);
+    }
+    return nb::make_tuple(ret1, ret2);
   }
 
 // For French-Wilson
@@ -514,7 +607,7 @@ struct IntensityIntegrator {
   ll_refine_D_S_py(np_array<const double> Io, np_array<const double> sigIo, np_array<const double> k_ani,
                    np_array<const double> S, np_array<const std::complex<double>, 2> Fc, np_array<const double, 2> D,
                    np_array<const int> c, np_array<const int> eps, np_array<const double> w, np_array<const int> bin,
-                   int max_cyc, bool single_D) const {
+                   int max_cyc, bool single_D, const std::vector<double>& s2_bin = {}) const {
     auto Io_ = Io.view();
     auto sigIo_ = sigIo.view();
     auto k_ani_ = k_ani.view();
@@ -537,135 +630,439 @@ struct IntensityIntegrator {
 
     auto ret = make_numpy_array<double>({n_bins, n_models + 1}); // [D0, D1, .., S]
     auto DS = ret.view<double, nb::ndim<2>>();
-    for (int i_bin = 0; i_bin < n_bins; ++i_bin) {
-      for (int j = 0; j < n_models; ++j)
-        DS(i_bin, j) = D_(i_bin, j);
-      DS(i_bin, n_models) = S_(i_bin);
+    for (size_t b = 0; b < n_bins; ++b) {
+      for (size_t j = 0; j < n_models; ++j)
+        DS(b, j) = D_(b, j);
+      DS(b, n_models) = S_(b);
     }
 
-    // Pre-group valid reflection indices by resolution bin
+    // 1. Group valid reflections by bin, estimate reference scale S_ref[b], and detect active secondary models
+    const size_t n_del = (single_D || n_models <= 1) ? 0 : (n_models - 1);
     std::vector<std::vector<size_t>> bin_refs(n_bins);
+    std::vector<double> bin_fc2_sum(n_bins, 0.0), bin_fc2_cnt(n_bins, 0.0), max_fc_del(n_del, 0.0);
     for (size_t i = 0; i < n_ref; ++i) {
-      if (!std::isnan(Io_(i)) && !std::isnan(sigIo_(i)) && w_(i) > 0 && bin_(i) >= 0 && bin_(i) < static_cast<int>(n_bins)) {
-        bin_refs[bin_(i)].push_back(i);
+      for (size_t d = 0; d < n_del; ++d) {
+        const double af = std::abs(Fc_(i, 1 + d));
+        if (std::isfinite(af) && af > max_fc_del[d])
+          max_fc_del[d] = af;
+      }
+      const int b = bin_(i);
+      if (b >= 0 && static_cast<size_t>(b) < n_bins && eps_(i) > 0) {
+        std::complex<double> fc_sum = Fc_(i, 0);
+        for (size_t j = 1; j < n_models; ++j)
+          fc_sum += Fc_(i, j);
+        const double fc2_eps = std::norm(fc_sum) / eps_(i);
+        if (std::isfinite(fc2_eps)) {
+          bin_fc2_sum[b] += fc2_eps;
+          bin_fc2_cnt[b] += 1.0;
+        }
+        if (!std::isnan(Io_(i)) && !std::isnan(sigIo_(i)) && sigIo_(i) > 0 && w_(i) > 0)
+          bin_refs[b].push_back(i);
       }
     }
 
-    for (size_t i_bin = 0; i_bin < n_bins; ++i_bin) {
-      const auto& refs = bin_refs[i_bin];
-      if (refs.empty()) continue;
+    std::vector<bool> active_del(n_del, false);
+    for (size_t d = 0; d < n_del; ++d)
+      active_del[d] = max_fc_del[d] > 1e-9;
 
-      for (int cyc = 0; cyc < max_cyc; ++cyc) {
-        const double S_curr = DS(i_bin, n_models);
+    std::vector<size_t> active_bins;
+    active_bins.reserve(n_bins);
+    for (size_t b = 0; b < n_bins; ++b)
+      if (!bin_refs[b].empty())
+        active_bins.push_back(b);
+    if (active_bins.empty())
+      return ret;
 
-        Eigen::VectorXd g_u_D = Eigen::VectorXd::Zero(n_models);
-        Eigen::MatrixXd H_u_D = Eigen::MatrixXd::Zero(n_models, n_models);
-        double S_num_sum = 0.0;
-        double Fc2_sum = 0.0;
-        double w_sum = 0.0;
+    // 2. Pack active-bin log parameters into a flat vector x: per bin [u_0, delta_1..delta_{n_del}, u_S]
+    //    where D_0 = exp(u_0), D_{1+d} = exp(u_0 + delta_d), S = exp(u_S).
+    //    Also compute sigma(I)-free directional reference power u_S_ref and effective reflection count n_eff_sigfree.
+    const size_t n_act = active_bins.size();
+    const size_t n_par_bin = 1 + n_del + 1;
+    const size_t s_loc = n_par_bin - 1;
+    const size_t dim = n_act * n_par_bin;
 
-        for (size_t i : refs) {
-          const double w_i = w_(i);
-          const double eps_i = eps_(i);
-          const double c_i = c_(i); // 1 = acentric, 2 = centric
-          const double k_ani_i = k_ani_(i);
-          const double sigIo_i = sigIo_(i);
-          const double sqrt_sigIo = std::sqrt(sigIo_i);
+    auto pct_sorted = [](const std::vector<double>& v, double p) {
+      if (v.empty()) return 0.0;
+      const double pos = p * static_cast<double>(v.size() - 1);
+      const size_t lo = static_cast<size_t>(std::floor(pos));
+      const size_t hi = std::min(v.size() - 1, lo + 1);
+      const double frac = pos - static_cast<double>(lo);
+      return v[lo] * (1.0 - frac) + v[hi] * frac;
+    };
 
-          // Sum Fc_total = sum_j (D_j * Fc_j)
-          std::complex<double> Fc_total = Fc_(i, 0) * DS(i_bin, 0);
-          for (size_t j = 1; j < n_models; ++j)
-            Fc_total += Fc_(i, j) * DS(i_bin, j);
-          const std::complex<double> Fc_total_conj = std::conj(Fc_total);
-          const double Fc_abs = std::abs(Fc_total_conj);
+    Eigen::VectorXd x(dim), x_min(dim), x_max(dim);
+    std::vector<double> u_S_ref(n_act, 0.0), mu_delta(n_act, 0.0), n_eff_sigfree(n_act, 0.0);
+    for (size_t a = 0; a < n_act; ++a) {
+      const size_t b = active_bins[a];
+      const size_t off = a * n_par_bin;
+      if (s2_bin.size() == n_bins)
+        mu_delta[a] = -0.25 * 45.0 * std::max(0.0, s2_bin[b] - 0.09);
 
-          const double to = Io_(i) / sigIo_i - sigIo_i / c_i / sq(k_ani_i) / S_curr / eps_i;
-          const double tf = k_ani_i * Fc_abs / sqrt_sigIo;
-          if (std::isnan(tf)) {
-            printf("tf is NaN: k_ani=%e Fc_abs=%e sqrt_sigIo=%e ", k_ani_i, Fc_abs, sqrt_sigIo);
-            for (size_t j = 0; j < n_models; ++j)
-              printf("Fc=%e D=%e ", std::abs(Fc_(i, j)), DS(i_bin, j));
-            printf("\n");
+      double k2_max_b = 1e-30;
+      for (size_t i : bin_refs[b])
+        k2_max_b = std::max(k2_max_b, sq(k_ani_(i)));
+
+      double wk2_sum = 0.0, wk4_sum = 0.0, fc2_w_sum = 0.0, fc2_w_cnt = 0.0;
+      double s0_num = 0.0, s0_den = 0.0, n_cen_b = 0.0;
+      for (size_t i : bin_refs[b]) {
+        const double k2_i = sq(k_ani_(i));
+        const double w_i = w_(i);
+        const double w_dir_i = w_i * sq(k2_i / k2_max_b);
+        wk2_sum += w_i * k2_i;
+        wk4_sum += w_i * sq(k2_i);
+        std::complex<double> fc_sum = Fc_(i, 0);
+        for (size_t j = 1; j < n_models; ++j)
+          fc_sum += Fc_(i, j);
+        const double fc2_eps = std::norm(fc_sum) / eps_(i);
+        if (std::isfinite(fc2_eps)) {
+          fc2_w_sum += w_dir_i * fc2_eps;
+          fc2_w_cnt += w_dir_i;
+        }
+        const double a_i = eps_(i) * k2_i;
+        s0_num += w_i * a_i * Io_(i);
+        s0_den += w_i * sq(a_i);
+        if (c_(i) == 2) n_cen_b += 1.0;
+      }
+      const double n_dir_a = wk4_sum > 1e-30 ? (sq(wk2_sum) / wk4_sum) : 0.0;
+      const double s0_emp = s0_den > 1e-30 ? std::max(0.0, s0_num / s0_den) : 0.0;
+      double n_info_a = 0.0;
+      if (s0_emp > 0.0) {
+        double v_noise_b = 0.0;
+        if (bin_refs[b].size() >= 6) {
+          std::vector<double> io_vals, mu_vals;
+          io_vals.reserve(bin_refs[b].size());
+          mu_vals.reserve(bin_refs[b].size());
+          for (size_t i : bin_refs[b]) {
+            io_vals.push_back(Io_(i));
+            mu_vals.push_back(eps_(i) * sq(k_ani_(i)) * s0_emp);
           }
-          const double sig1 = sq(k_ani_i) * S_curr * eps_i / sigIo_i;
-          if (sig1 < 0) continue;
+          std::sort(io_vals.begin(), io_vals.end());
+          std::sort(mu_vals.begin(), mu_vals.end());
+          // 0.158655 = Phi(-1) (-1 sigma of N(0,1), unit prefactor for Gaussian q50 - q16);
+          // noiseless Wilson q50 - q16 is 0.5204*mu (acentric) and 0.4149*mu (centric)
+          const double q16 = pct_sorted(io_vals, 0.158655);
+          const double q50 = pct_sorted(io_vals, 0.50);
+          const double med_mu = pct_sorted(mu_vals, 0.50);
+          const double fcen = n_cen_b / static_cast<double>(bin_refs[b].size());
+          const double wilson_fac = (1.0 - fcen) * 0.5204 + fcen * 0.4149;
+          const double obs_low = std::max(0.0, q50 - q16);
+          v_noise_b = std::max(0.0, sq(obs_low) - sq(wilson_fac * med_mu)) + (q50 < 0.0 ? sq(q50) : 0.0);
+        }
+        for (size_t i : bin_refs[b]) {
+          const double mu_i = eps_(i) * sq(k_ani_(i)) * s0_emp;
+          const double vsig_i = c_(i) * sq(mu_i);
+          n_info_a += w_(i) * vsig_i / std::max(vsig_i + v_noise_b, 1e-30);
+        }
+      }
+      n_eff_sigfree[a] = std::min(n_dir_a, n_info_a);
 
-          const double k_den = c_i == 1 ? 0.0 : -0.5;
-          const double det = std::sqrt(0.5 * x_plus_sqrt_xsq_plus_y(to, 2 * (2 * k_den + 1)));
-          const bool use_exp2 = det < exp2_threshold;
-          const double root_den = find_root(k_den, to, tf, sig1, static_cast<int>(c_i), det, false, use_exp2);
+      const double s_init = (std::isfinite(S_(b)) && S_(b) > 0) ? S_(b) : 1.0;
+      const double s_fc = fc2_w_cnt > 1e-12 ? (fc2_w_sum / fc2_w_cnt)
+                        : (bin_fc2_cnt[b] > 0 ? (bin_fc2_sum[b] / bin_fc2_cnt[b]) : s_init);
+      const double s_ref = std::max(1e-12, s_fc > 1e-12 ? s_fc : s_init);
+      const double s_min_b = std::max(1e-12, 1e-6 * s_ref);
+      u_S_ref[a] = std::log(s_ref);
 
-          const double j_ratio_1 = integ_j_ratio(k_den + 1.0, k_den, false, to, tf, sig1, static_cast<int>(c_i),
-                                                 root_den, use_exp2, h, N, ewmax, false) * sigIo_i / sq(k_ani_i);
-          const double j_ratio_2 = integ_j_ratio(k_den + 0.5, k_den, true, to, tf, sig1, static_cast<int>(c_i),
-                                                 root_den, use_exp2, h, N, ewmax, false) * sqrt_sigIo / k_ani_i;
+      const double d0_init = (std::isfinite(D_(b, 0)) && D_(b, 0) > 0) ? D_(b, 0) : 0.9;
+      x(off) = std::log(std::clamp(d0_init, 1e-4, 10.0));
+      x_min(off) = -9.0;
+      x_max(off) = std::log(10.0);
 
-          // Gradient wrt D in original space
-          const double tmp_D = ll_int_der1_D(S_curr, Fc_abs, static_cast<int>(c_i), static_cast<int>(eps_i), j_ratio_2);
+      for (size_t d = 0; d < n_del; ++d) {
+        if (active_del[d]) {
+          const double dj_init = (std::isfinite(D_(b, 1 + d)) && D_(b, 1 + d) > 0) ? D_(b, 1 + d) : d0_init;
+          x(off + 1 + d) = std::clamp(std::log(dj_init / d0_init), -4.0, 2.0);
+          x_min(off + 1 + d) = -6.0;
+          x_max(off + 1 + d) = 2.0;
+        } else {
+          x(off + 1 + d) = x_min(off + 1 + d) = x_max(off + 1 + d) = 0.0;
+        }
+      }
 
-          // Expected Fisher Information weight factor for D
-          const double factor_D = sq(3.0 - c_i) / (S_curr * eps_i * (sq(Fc_abs) + 1e-8));
+      x(off + s_loc) = std::log(std::max(s_min_b, s_init));
+      x_min(off + s_loc) = std::log(s_min_b);
+      x_max(off + s_loc) = std::log(std::max(1e4, 1e4 * s_ref));
+    }
+    const Eigen::VectorXd x_init = x;
 
-          for (size_t j = 0; j < n_models; ++j) {
-            const double dF_j = (Fc_(i, j) * Fc_total_conj).real();
-            const double D_j = DS(i_bin, j);
+    auto make_D_row = [&](const Eigen::Ref<const Eigen::VectorXd>& seg) {
+      Eigen::RowVectorXd D_row(n_models);
+      const double d0 = std::exp(seg(0));
+      if (single_D || n_models == 1) {
+        D_row.setConstant(d0);
+      } else {
+        D_row(0) = d0;
+        for (size_t d = 0; d < n_del; ++d)
+          D_row(1 + d) = active_del[d] ? (d0 * std::exp(seg(1 + d))) : 1.0;
+      }
+      return D_row;
+    };
 
-            // Log-space gradient: g_u(j) = D_j * (dLL / dD_j)
-            g_u_D(j) += w_i * tmp_D * dF_j * D_j;
+    // 3. Per-bin negative log-likelihood, score, and noise-aware Expected Fisher block
+    auto eval_bin = [&](size_t a, const Eigen::Ref<const Eigen::VectorXd>& seg,
+                        Eigen::VectorXd* g_out, Eigen::MatrixXd* H_out, double* n_eff_out) {
+      const size_t b = active_bins[a];
+      const Eigen::RowVectorXd D_row = make_D_row(seg);
+      const double S_curr = std::exp(seg(s_loc));
+      double ll_sum = 0.0;
 
-            for (size_t k = 0; k < n_models; ++k) {
-              const double dF_k = (Fc_(i, k) * Fc_total_conj).real();
-              const double D_k = DS(i_bin, k);
+      if (!g_out) {
+        for (size_t i : bin_refs[b]) {
+          std::complex<double> Fc_tot = Fc_(i, 0) * D_row(0);
+          for (size_t j = 1; j < n_models; ++j)
+            Fc_tot += Fc_(i, j) * D_row(j);
+          const double val = ll_int(Io_(i), sigIo_(i), k_ani_(i), S_curr * eps_(i), std::abs(Fc_tot), c_(i));
+          if (std::isfinite(val))
+            ll_sum += w_(i) * val;
+        }
+        return ll_sum;
+      }
 
-              // Log-space Expected Hessian: H_u(j,k) = D_j * H_D(j,k) * D_k
-              H_u_D(j, k) += w_i * factor_D * dF_j * dF_k * D_j * D_k;
+      g_out->setZero(n_par_bin);
+      H_out->setZero(n_par_bin, n_par_bin);
+      double n_eff_b = 0.0;
+      Eigen::VectorXd v_h(1 + n_del), v_g(1 + n_del);
+
+      for (size_t i : bin_refs[b]) {
+        const double w_i = w_(i), eps_i = eps_(i), k_ani_i = k_ani_(i), sigIo_i = sigIo_(i);
+        const int c_i = c_(i);
+        const double Seps = S_curr * eps_i;
+        const double sig1 = sq(k_ani_i) * Seps / sigIo_i;
+        if (!(sig1 > 0)) continue;
+
+        std::complex<double> Fc_tot = Fc_(i, 0) * D_row(0);
+        for (size_t j = 1; j < n_models; ++j)
+          Fc_tot += Fc_(i, j) * D_row(j);
+        const std::complex<double> Fc_conj = std::conj(Fc_tot);
+        const double Fc_abs = std::abs(Fc_conj);
+
+        const double sqrt_sigIo = std::sqrt(sigIo_i);
+        const double to = Io_(i) / sigIo_i - sigIo_i / c_i / sq(k_ani_i) / Seps;
+        const double tf = k_ani_i * Fc_abs / sqrt_sigIo;
+        const double k_den = c_i == 1 ? 0.0 : -0.5;
+        const double det = std::sqrt(0.5 * x_plus_sqrt_xsq_plus_y(to, 2 * (2 * k_den + 1)));
+        const bool use_exp2 = det < exp2_threshold;
+        const double root_den = find_root(k_den, to, tf, sig1, c_i, det, false, use_exp2);
+
+        const double logj = integ_j(k_den, to, tf, sig1, c_i, false, true, exp2_threshold, h, N, ewmax);
+        const double ll_i = (3 - c_i) * std::log(k_ani_i) + (std::log(Seps) + sq(Fc_abs) / Seps) / c_i - logj;
+        if (std::isfinite(ll_i))
+          ll_sum += w_i * ll_i;
+
+        const double j_ratio_1 = integ_j_ratio(k_den + 1.0, k_den, false, to, tf, sig1, c_i,
+                                               root_den, use_exp2, h, N, ewmax) * sigIo_i / sq(k_ani_i);
+        const double j_ratio_2 = integ_j_ratio(k_den + 0.5, k_den, true, to, tf, sig1, c_i,
+                                               root_den, use_exp2, h, N, ewmax) * sqrt_sigIo / k_ani_i;
+
+        v_h.setZero();
+        v_h(0) = Fc_abs;
+        if (Fc_abs > 1e-12) {
+          v_g.setZero();
+          double g0_proj = (Fc_(i, 0) * Fc_conj).real() / Fc_abs * D_row(0);
+          for (size_t j = 1; j < n_models; ++j) {
+            const double proj = (Fc_(i, j) * Fc_conj).real() / Fc_abs * D_row(j);
+            if (single_D) {
+              g0_proj += proj;
+            } else if (active_del[j - 1]) {
+              g0_proj += proj;
+              v_g(j) = v_h(j) = proj;
             }
           }
-
-          // Numerator term for analytical EM update of S
-          const double w_c = w_i / c_i;
-          const double S_num_i = (sq(Fc_abs) + j_ratio_1 - 2.0 * Fc_abs * j_ratio_2) / eps_i;
-          S_num_sum += w_c * S_num_i;
-          Fc2_sum += w_c * sq(Fc_abs) / eps_i;
-          w_sum += w_c;
+          v_g(0) = g0_proj;
+          const double g_Fc = (3 - c_i) * (Fc_abs - j_ratio_2) / Seps;
+          g_out->head(1 + n_del) += (w_i * g_Fc) * v_g;
         }
+        (*g_out)(s_loc) += w_i * S_curr * ll_int_der1_S(S_curr, Fc_abs, c_i, eps_i, j_ratio_1, j_ratio_2);
 
-        if (w_sum <= 0) break;
+        const double sigI_iso2 = sq(sigIo_i / sq(k_ani_i));
+        const double sig_var = c_i * (2.0 * sq(Fc_abs) * Seps + sq(Seps));
+        const double V = std::max(1e-30, sig_var + sigI_iso2);
+        n_eff_b += w_i * (sig_var / V);
 
-        // Regularize Hessian diagonal
-        for (size_t j = 0; j < n_models; ++j)
-          H_u_D(j, j) += 1e-6;
+        const double W_Fc = 4.0 * sq(Fc_abs) / V;
+        const double H_Fc_uS = 2.0 * Fc_abs * Seps / V;
+        const double H_uS_uS = sq(Seps) / V + sq(c_i * Fc_abs * Seps) * (2.0 * sq(Fc_abs) + Seps) / sq(V);
 
-        // Solve shift for D in log-space: delta_u = - H_u^{-1} * g_u
-        Eigen::VectorXd delta_u(n_models);
-        if (single_D) {
-          const double g_sum = g_u_D.sum();
-          const double H_sum = H_u_D.sum();
-          delta_u.setConstant(-g_sum / H_sum);
-        } else {
-          delta_u = -SymMatEig(H_u_D).inv() * g_u_D;
-        }
+        H_out->topLeftCorner(1 + n_del, 1 + n_del).noalias() += (w_i * W_Fc) * (v_h * v_h.transpose());
+        H_out->col(s_loc).head(1 + n_del) += (w_i * H_Fc_uS) * v_h;
+        H_out->row(s_loc).head(1 + n_del) += (w_i * H_Fc_uS) * v_h.transpose();
+        (*H_out)(s_loc, s_loc) += w_i * H_uS_uS;
+      }
+      *n_eff_out = n_eff_b;
+      return ll_sum;
+    };
 
-        // Update D_j in log-space with step capping
-        double max_abs_shift = 0.0;
-        for (size_t j = 0; j < n_models; ++j) {
-          const double shift = std::min(1.0, std::max(-1.0, delta_u(j)));
-          DS(i_bin, j) = std::max(1e-4, DS(i_bin, j) * std::exp(shift));
-          max_abs_shift = std::max(max_abs_shift, std::abs(shift));
-        }
-
-        // Analytical EM update for S with scale-invariant lower bound
-        const double S_min = std::max(1e-12, 1e-6 * (Fc2_sum / w_sum));
-        const double S_new = std::max(S_min, S_num_sum / w_sum);
-        const double S_rel_change = std::abs(S_new - S_curr) / S_curr;
-        DS(i_bin, n_models) = S_new;
-
-        // Convergence test: stop early when shifts are below 0.1%
-        if (max_abs_shift < 1e-3 && S_rel_change < 1e-3)
-          break;
+    // 4. Joint damped Fisher-scoring optimization across active bins
+    //    Regularize in terms of physical logit(sigma_A^2) = tau_a = 2*u_{0,a} + u_{S,ref,a} - u_{S,a}
+    //    and normalized error scale u_{S,a} - u_{S,ref,a}, weighted purely by sigma(I)-free n_eff_sigfree.
+    // Baseline lam_pair_tau = 1.0 keeps smooth cross-bin coupling on tau = logit(sigma_A^2),
+    // preventing S -> 0 (tau -> +inf, where d(-LL)/d(ln S) = O(S) -> 0) when sigIo is overestimated.
+    constexpr double del_pair_w = 10.0, del_anc_w = 0.5, base_lam_pair_tau = 1.0;
+    std::vector<double> lam_pair_tau(n_act > 1 ? n_act - 1 : 0, base_lam_pair_tau);
+    std::vector<double> lam_pair_S(n_act > 1 ? n_act - 1 : 0, 0.0);
+    std::vector<double> lam_mono_tau(n_act > 1 ? n_act - 1 : 0, 0.0);
+    for (size_t a = 0; a + 1 < n_act; ++a) {
+      const double np = std::min(n_eff_sigfree[a], n_eff_sigfree[a + 1]);
+      const size_t b_next = active_bins[a + 1];
+      const double s2_next = (s2_bin.size() == n_bins) ? s2_bin[b_next] : 0.0;
+      const double tau_thresh = (s2_next > 0.06) ? 25.0 : 12.0;
+      if (np < tau_thresh)
+        lam_pair_tau[a] = base_lam_pair_tau + 4.0 * sq(1.0 - np / tau_thresh);
+      if (np < 12.0)
+        lam_pair_S[a] = 4.0 * sq(1.0 - np / 12.0);
+      if (s2_next > 0.06 && np < 28.0)
+        lam_mono_tau[a] = 16.0 * sq(1.0 - np / 28.0);
+    }
+    std::vector<double> lam_anc_tau(n_act, 0.0), lam_anc_S(n_act, 0.0);
+    for (size_t a = 0; a < n_act; ++a) {
+      if (n_eff_sigfree[a] < 12.0) {
+        const double f = sq(1.0 - n_eff_sigfree[a] / 12.0);
+        lam_anc_tau[a] = 6.0 * f;
+        lam_anc_S[a] = 3.0 * f;
       }
     }
 
+    auto eval_reg = [&](const Eigen::VectorXd& xv, Eigen::VectorXd* g_acc, Eigen::MatrixXd* H_acc) {
+      double reg = 0.0;
+      auto add_anchor = [&](size_t idx, double w_reg, double target) {
+        if (!(w_reg > 0.0)) return;
+        const double d = xv(idx) - target;
+        reg += 0.5 * w_reg * sq(d);
+        if (g_acc) {
+          (*g_acc)(idx) += w_reg * d;
+          (*H_acc)(idx, idx) += w_reg;
+        }
+      };
+      auto add_tau_anchor = [&](size_t a, double w_reg) {
+        if (!(w_reg > 0.0)) return;
+        const size_t i0 = a * n_par_bin, iS = i0 + s_loc;
+        const double tau_cur = 2.0 * xv(i0) - xv(iS);
+        const double tau_ini = 2.0 * x_init(i0) - x_init(iS);
+        const double d = tau_cur - tau_ini;
+        reg += 0.5 * w_reg * sq(d);
+        if (g_acc) {
+          (*g_acc)(i0) += 2.0 * w_reg * d;
+          (*g_acc)(iS) -= w_reg * d;
+          (*H_acc)(i0, i0) += 4.0 * w_reg;
+          (*H_acc)(iS, iS) += w_reg;
+          (*H_acc)(i0, iS) -= 2.0 * w_reg;
+          (*H_acc)(iS, i0) -= 2.0 * w_reg;
+        }
+      };
+      auto add_pair = [&](size_t i1, size_t i2, double w_reg, double m1, double m2) {
+        if (!(w_reg > 0.0)) return;
+        const double d = (xv(i2) - m2) - (xv(i1) - m1);
+        reg += 0.5 * w_reg * sq(d);
+        if (g_acc) {
+          (*g_acc)(i1) -= w_reg * d;
+          (*g_acc)(i2) += w_reg * d;
+          (*H_acc)(i1, i1) += w_reg;
+          (*H_acc)(i2, i2) += w_reg;
+          (*H_acc)(i1, i2) -= w_reg;
+          (*H_acc)(i2, i1) -= w_reg;
+        }
+      };
+      auto add_tau_pair = [&](size_t a, double w_reg, bool only_if_increasing) {
+        if (!(w_reg > 0.0)) return;
+        const size_t o1 = a * n_par_bin, o2 = (a + 1) * n_par_bin;
+        const double tau1 = 2.0 * xv(o1) + u_S_ref[a] - xv(o1 + s_loc);
+        const double tau2 = 2.0 * xv(o2) + u_S_ref[a + 1] - xv(o2 + s_loc);
+        const double d = tau2 - tau1;
+        if (only_if_increasing && d <= 0.0) return;
+        reg += 0.5 * w_reg * sq(d);
+        if (g_acc) {
+          const size_t idx[4] = {o1, o1 + s_loc, o2, o2 + s_loc};
+          const double coef[4] = {-2.0, 1.0, 2.0, -1.0};
+          for (int k = 0; k < 4; ++k) {
+            (*g_acc)(idx[k]) += w_reg * d * coef[k];
+            for (int m = 0; m < 4; ++m)
+              (*H_acc)(idx[k], idx[m]) += w_reg * coef[k] * coef[m];
+          }
+        }
+      };
+
+      for (size_t a = 0; a < n_act; ++a) {
+        const size_t off = a * n_par_bin;
+        add_tau_anchor(a, lam_anc_tau[a]);
+        add_anchor(off + s_loc, lam_anc_S[a], x_init(off + s_loc));
+        for (size_t d = 0; d < n_del; ++d) {
+          if (active_del[d])
+            add_anchor(off + 1 + d, del_anc_w, (d == n_del - 1) ? mu_delta[a] : 0.0);
+          else if (H_acc)
+            (*H_acc)(off + 1 + d, off + 1 + d) += 1.0;
+        }
+      }
+      for (size_t a = 0; a + 1 < n_act; ++a) {
+        const size_t o1 = a * n_par_bin, o2 = (a + 1) * n_par_bin;
+        add_tau_pair(a, lam_pair_tau[a], false);
+        add_tau_pair(a, lam_mono_tau[a], true);
+        add_pair(o1 + s_loc, o2 + s_loc, lam_pair_S[a], u_S_ref[a], u_S_ref[a + 1]);
+        for (size_t d = 0; d < n_del; ++d) {
+          if (!active_del[d]) continue;
+          const double m1 = (d == n_del - 1) ? mu_delta[a] : 0.0;
+          const double m2 = (d == n_del - 1) ? mu_delta[a + 1] : 0.0;
+          add_pair(o1 + 1 + d, o2 + 1 + d, del_pair_w, m1, m2);
+        }
+      }
+      return reg;
+    };
+
+    for (int cyc = 0; cyc < max_cyc; ++cyc) {
+      Eigen::VectorXd G = Eigen::VectorXd::Zero(dim);
+      Eigen::MatrixXd H = Eigen::MatrixXd::Zero(dim, dim);
+      std::vector<double> n_eff(n_act, 0.0);
+      double base_ll = 0.0;
+
+      for (size_t a = 0; a < n_act; ++a) {
+        const size_t off = a * n_par_bin;
+        Eigen::VectorXd g_b;
+        Eigen::MatrixXd H_b;
+        base_ll += eval_bin(a, x.segment(off, n_par_bin), &g_b, &H_b, &n_eff[a]);
+        G.segment(off, n_par_bin) = g_b;
+        H.block(off, off, n_par_bin, n_par_bin) = H_b;
+      }
+      H.diagonal().array() += 1e-5;
+
+      const double f0 = base_ll + eval_reg(x, &G, &H);
+
+      Eigen::VectorXd step = -H.ldlt().solve(G);
+      if (G.dot(step) >= 0.0)
+        step = -G.cwiseQuotient(H.diagonal().cwiseMax(1e-3));
+      const double max_raw = step.cwiseAbs().maxCoeff();
+      if (!std::isfinite(max_raw) || max_raw < 1e-4)
+        break;
+      if (max_raw > 1.5)
+        step *= 1.5 / max_raw;
+
+      bool accepted = false;
+      double used_alpha = 0.0;
+      for (double alpha : {1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125}) {
+        const Eigen::VectorXd x_try = (x + alpha * step).cwiseMax(x_min).cwiseMin(x_max);
+        double ll_try = 0.0;
+        for (size_t a = 0; a < n_act; ++a)
+          ll_try += eval_bin(a, x_try.segment(a * n_par_bin, n_par_bin), nullptr, nullptr, nullptr);
+        const double f_try = ll_try + eval_reg(x_try, nullptr, nullptr);
+        if (std::isfinite(f_try) && f_try <= f0 + 1e-9 * (std::abs(f0) + 1.0)) {
+          x = x_try;
+          accepted = true;
+          used_alpha = alpha;
+          if (std::abs(f0 - f_try) <= 1e-6 * std::max(1.0, std::abs(f0)) && used_alpha * max_raw < 1e-3)
+            cyc = max_cyc;
+          break;
+        }
+      }
+      if (!accepted || used_alpha * max_raw < 1e-4)
+        break;
+    }
+
+    for (size_t a = 0; a < n_act; ++a) {
+      const size_t b = active_bins[a];
+      const auto seg = x.segment(a * n_par_bin, n_par_bin);
+      const Eigen::RowVectorXd D_row = make_D_row(seg);
+      for (size_t j = 0; j < n_models; ++j)
+        DS(b, j) = D_row(j);
+      DS(b, n_models) = std::exp(seg(s_loc));
+    }
     return ret;
   }
 };
@@ -710,7 +1107,7 @@ void add_intensity(nb::module_& m) {
   },
         nb::arg("k_num"), nb::arg("k_den"), nb::arg("l"), nb::arg("to"), nb::arg("tf"),
         nb::arg("sig1"), nb::arg("c"), nb::arg("root_den"), nb::arg("use_exp2"),
-        nb::arg("h")=0.5, nb::arg("N")=200, nb::arg("ewmax")=20., nb::arg("use_shortcut")=true);
+        nb::arg("h")=0.5, nb::arg("N")=200, nb::arg("ewmax")=20., nb::arg("use_shortcut")=false);
   nb::class_<IntensityIntegrator>(m, "IntensityIntegrator")
     .def(nb::init<>())
     .def_rw("h", &IntensityIntegrator::h)
@@ -810,9 +1207,13 @@ void add_intensity(nb::module_& m) {
     .def("ll_int_der1_ani", &IntensityIntegrator::ll_int_der1_params_py<false>)
     .def("find_ll_int_S_from_current_estimates", &IntensityIntegrator::find_ll_int_S_from_current_estimates_py)
     .def("ll_int_der_fc", &IntensityIntegrator::ll_int_der_fc_py)
+    .def("ll_int_der12_fc", &IntensityIntegrator::ll_int_der12_fc_py)
     .def("ll_int_fw_der1_S", &IntensityIntegrator::ll_int_fw_der1_params_py<true>)
     .def("ll_int_fw_der1_ani", &IntensityIntegrator::ll_int_fw_der1_params_py<false>)
-    .def("ll_refine_D_S", &IntensityIntegrator::ll_refine_D_S_py)
+    .def("ll_refine_D_S", &IntensityIntegrator::ll_refine_D_S_py,
+         nb::arg("Io"), nb::arg("sigIo"), nb::arg("k_ani"), nb::arg("S"), nb::arg("Fc"), nb::arg("D"),
+         nb::arg("c"), nb::arg("eps"), nb::arg("w"), nb::arg("bin"), nb::arg("max_cyc"), nb::arg("single_D"),
+         nb::arg("s2_bin") = std::vector<double>{})
     ;
   m.def("lambertw", &lambertw::lambertw);
   m.def("find_root", &find_root);

@@ -187,6 +187,97 @@ def mtz_selected(mtz, columns):
     return mtz2
 # mtz_selected()
 
+def calc_lowtail_vnoise(Io_b, mu_b, c_b):
+    """
+    sigma(I)-free experimental intensity error variance estimate from the lower tail (q50 - q15.87) of Io_b.
+    Immune to bright upper-tail structural spikes (superstructures, fiber/sheet reflections, heavy atoms).
+    """
+    if len(Io_b) < 6:
+        return 0.0
+    # 15.8655% = Phi(-1) (-1 sigma of N(0,1), so q50 - q16 = sigma_meas for Gaussian noise);
+    # noiseless Wilson q50 - q16 is ln(2*Phi(1))*mu = 0.5204*mu (acentric) and 0.4149*mu (centric)
+    q16, q50 = numpy.percentile(Io_b, [15.8655, 50.0])
+    obs_low_spread = max(0.0, float(q50 - q16))
+    med_mu = float(numpy.median(mu_b))
+    fcen = float(numpy.mean(c_b == 2.0))
+    wilson_fac = (1.0 - fcen) * 0.5204 + fcen * 0.4149
+    sig_low_spread = wilson_fac * med_mu
+    v_noise = max(0.0, obs_low_spread ** 2 - sig_low_spread ** 2)
+    if q50 < 0.0:
+        v_noise += float(q50 ** 2)
+    return float(v_noise)
+# calc_lowtail_vnoise()
+
+def estimate_sigfree_effective_obs(hkldata, obs_col="I", b_aniso=None):
+    """
+    Estimate effective informative observation count n_eff and volume-equivalent
+    effective resolution d_eff without relying on sigma(I) / sigma(F), using
+    anisotropic falloff b_aniso (e.g. from Cycle-0 LsqScale) in a single pass.
+    """
+    assert obs_col in ("I", "FP")
+    df = hkldata.df
+    obs_arr = df[obs_col].to_numpy(dtype=float)
+    valid = numpy.isfinite(obs_arr)
+    n_obs = int(numpy.sum(valid))
+    n_all = max(1, len(df))
+    d_nom = float(hkldata.d_min_max(labs=[obs_col])[0])
+    if n_obs < 20:
+        d_eff = max(d_nom, d_nom * ((max(n_obs, 1) / float(n_all)) ** (-1.0 / 3.0)))
+        return float(n_obs), float(d_eff)
+
+    eps = df.epsilon.to_numpy(dtype=float)
+    c = df.centric.to_numpy(dtype=float) + 1.0
+    s2 = 1.0 / (hkldata.d_spacings().to_numpy(dtype=float) ** 2)
+    n_sh = int(numpy.clip(n_obs // 150, 5, 25))
+    edges = numpy.linspace(numpy.min(s2[valid]), numpy.max(s2[valid]) + 1e-12, n_sh + 1)
+    sh_idx = numpy.clip(numpy.searchsorted(edges, s2, side="right") - 1, 0, n_sh - 1)
+
+    if obs_col != "I":
+        w_info = numpy.zeros(len(df), dtype=float)
+        for b in range(n_sh):
+            m = valid & (sh_idx == b) & (eps > 0)
+            if numpy.sum(m) < 5:
+                w_info[m] = 1.0
+                continue
+            fn = obs_arr[m] / numpy.sqrt(eps[m])
+            mean_f = float(numpy.mean(fn))
+            if mean_f <= 0.0:
+                continue
+            rel_var = float(numpy.var(fn)) / (mean_f ** 2)
+            fcen = float(numpy.mean(c[m] == 2.0))
+            wilson_rv = (1.0 - fcen) * (4.0 / numpy.pi - 1.0) + fcen * (numpy.pi / 2.0 - 1.0)
+            w_info[m] = float(numpy.clip(rel_var / max(wilson_rv * 0.85, 1e-6), 0.0, 1.0))
+        n_eff = float(numpy.sum(w_info))
+        d_eff = max(d_nom, d_nom * ((max(n_eff, 1.0) / float(n_all)) ** (-1.0 / 3.0)))
+        return n_eff, float(d_eff)
+
+    if b_aniso is not None:
+        k_ani2 = numpy.asarray(hkldata.debye_waller_factors(b_cart=b_aniso), dtype=float) ** 2
+    elif "k_aniso" in df:
+        k_ani2 = df["k_aniso"].to_numpy(dtype=float) ** 2
+    else:
+        k_ani2 = numpy.ones(len(df), dtype=float)
+
+    w_info = numpy.zeros(len(df), dtype=float)
+    for b in range(n_sh):
+        m = valid & (sh_idx == b) & (eps > 0)
+        if not numpy.any(m):
+            continue
+        a = eps[m] * k_ani2[m]
+        den = float(numpy.sum(a * a))
+        Sigma_b = max(0.0, float(numpy.sum(a * obs_arr[m])) / den) if den > 1e-30 else 0.0
+        if Sigma_b <= 0.0:
+            continue
+        mu_m = a * Sigma_b
+        vn = calc_lowtail_vnoise(obs_arr[m], mu_m, c[m])
+        vs = c[m] * (mu_m ** 2)
+        w_info[m] = vs / numpy.maximum(vs + vn, 1e-30)
+
+    n_eff = float(numpy.sum(w_info))
+    d_eff = max(d_nom, d_nom * ((max(n_eff, 1.0) / float(n_all)) ** (-1.0 / 3.0)))
+    return n_eff, float(d_eff)
+# estimate_sigfree_effective_obs()
+
 def decide_ml_binning(hkldata, data_label, free_label, free, use, n_per_bin, max_bins):
     assert use in ("all", "work", "test")
     if n_per_bin is None:
@@ -400,6 +491,39 @@ class HklData:
         self.df[f"bin_{name}"] = bin_number
         self.binned_df[name] = pandas.DataFrame(dict(d_max=d_max_all, d_min=d_min_all), index=list(range(binner.size)))
     # setup_binning()
+
+    def merge_sparse_outer_bins(self, name, valid_est_mask, min_per_bin, keep_inner=3):
+        bins = [[i, sel, float(self.binned_df[name].loc[i, "d_max"]), float(self.binned_df[name].loc[i, "d_min"])]
+                for i, sel in self._bin_and_indices[name]]
+        min_keep = max(1, int(keep_inner))
+        if len(bins) <= min_keep:
+            return len(bins)
+        merged = False
+        i = len(bins) - 1
+        while i >= min_keep and len(bins) > min_keep:
+            n_est_i = int(numpy.sum(valid_est_mask[bins[i][1]]))
+            if n_est_i < min_per_bin:
+                bins[i - 1][1] = numpy.sort(numpy.concatenate([bins[i - 1][1], bins[i][1]]))
+                bins[i - 1][2] = max(bins[i - 1][2], bins[i][2])
+                bins[i - 1][3] = min(bins[i - 1][3], bins[i][3])
+                bins.pop(i)
+                merged = True
+            i -= 1
+        if merged:
+            bin_num = numpy.zeros(len(self.df.index), dtype=numpy.int32)
+            new_list = []
+            d_max_all, d_min_all = [], []
+            for new_i, (_, sel, dmax_b, dmin_b) in enumerate(bins):
+                bin_num[sel] = new_i
+                new_list.append((new_i, sel))
+                d_max_all.append(dmax_b)
+                d_min_all.append(dmin_b)
+            self._bin_and_indices[name] = new_list
+            self.df[f"bin_{name}"] = bin_num
+            self.binned_df[name] = pandas.DataFrame(dict(d_max=d_max_all, d_min=d_min_all), index=list(range(len(bins))))
+            logger.writeln(f"Merged sparse outer {name} bin(s): n_bins reduced to {len(bins)}")
+        return len(bins)
+    # merge_sparse_outer_bins()
 
     def setup_relion_binning(self, name, sort=False):
         max_edge = max(self.cell.parameters[:3])

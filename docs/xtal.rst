@@ -3,7 +3,7 @@ Crystallographic refinement
 
 Getting started
 ---------------
-To perform crystallographic refinement with Servalcat, it is necessary to specify an input model (PDB, mmCIF or smCIF), diffraction data (MTZ or CIF format) and radiation source type (xray, neutron or electron). For example:
+To perform crystallographic refinement with Servalcat, it is necessary to specify an input model (PDB, mmCIF or smCIF), diffraction data (MTZ or CIF format) and radiation source type (``xray``, ``neutron``, ``electron``, or ``custom``). For example:
 
 .. code-block:: console
 
@@ -12,7 +12,7 @@ To perform crystallographic refinement with Servalcat, it is necessary to specif
      -s xray \
      [-o prefix]
 
-Output files:
+Output files (default ``prefix`` is ``<model>_refined``):
    * ``prefix.pdb``: refined model (legacy PDB format)
    * ``prefix.mmcif``: refined model (mmCIF format)
    * ``prefix.mtz``: 2Fo-Fc and Fo-Fc maps which can be auto-opened with Coot.
@@ -20,7 +20,7 @@ Output files:
 The model files carry a deposition-style ``REMARK 3`` (and the matching ``_refine``, ``_refine_ls_shell``, ``_refine_ls_restr`` and ``_refine_hist`` items in the mmCIF file): data used in the refinement, R-values, the outer resolution bin, the number of protein, nucleic acid, heterogen and solvent atoms, the mean and the overall anisotropic B, the Cruickshank DPI of the coordinates, correlation coefficients, the restraint statistics, the TLS groups, the bulk solvent parameters and other remarks. Items that cannot be known (for example the Wilson B or the experimental details) are ``NULL``. The content does not depend on ``--seq``.
 
 Output logs:
-   * ``servalcat.log``
+   * ``prefix.log``
    * ``prefix_stats.json``: refinement statistics per cycle in JSON format
 
 Frequently used options
@@ -28,7 +28,7 @@ Frequently used options
 
    * ``--ligand [LIGAND ...]``: Restraint dictionary CIF file(s)
    * ``--ncycle NCYCLE``: Number of refinement cycles. Default: 10
-   * ``--weight WEIGHT``: Starting value of the weight for the experimental data term (default: automatically determined from resolution). By default, the weight is further adjusted to achieve bond length rmsZ in the range between 0.5 and 1.0. This can be changed using the option ``--target_bond_rmsz_range MIN_RMSZ MAX_RMSZ``. With ``--weight_adjust_mode linear`` the weight is rescaled in every cycle in which the bond rmsZ is outside this range (by MAX_RMSZ/rmsZ or MIN_RMSZ/rmsZ, at most a factor of 0.5 or 2 per cycle), which reaches a narrow target range (e.g. 0.25 0.45 at medium resolution) within a few cycles (``--weight_adjust_mode power`` uses the square of these ratios, at most a factor of 0.25 or 4 per cycle: faster, but it overshoots more easily; ``--weight_adjust_mode power_linear`` uses power in the first half of the cycles, to get near the target quickly, and linear in the rest, to settle); the default mode only makes small steps when the rmsZ is moving away from the range.
+   * ``--weight WEIGHT``: Starting value of the weight for the experimental data term (default: automatically determined from resolution). By default, the weight is further adjusted to achieve a bond length rmsZ in a range that depends on the effective resolution. This can be changed using the option ``--target_bond_rmsz_range MIN_RMSZ MAX_RMSZ``. With ``--weight_adjust_mode linear`` the weight is rescaled in every cycle in which the bond rmsZ is outside this range (by MAX_RMSZ/rmsZ or MIN_RMSZ/rmsZ, at most a factor of 0.5 or 2 per cycle), which reaches a narrow target range (e.g. 0.25 0.45 at medium resolution) within a few cycles (``--weight_adjust_mode power`` uses the square of these ratios, at most a factor of 0.25 or 4 per cycle: faster, but it overshoots more easily; ``--weight_adjust_mode power_linear`` uses power in the first half of the cycles, to get near the target quickly, and linear in the rest, to settle).
    * ``--ncsr``: Use local restraints for non-crystallographic symmetry
    * ``--tls``, ``--tls_per_chain``, ``--tls_file FILE``, ``--tls_ncycle N``: TLS refinement (see below)
    * ``--jellybody``: Use jelly body restraints
@@ -193,8 +193,8 @@ Anyway, we can specify to use intensities or separate Friedel pairs as follows:
   * ``--labin F(+),SIGF(+),F(-),SIGF(-),FreeR_flag`` (refinement against amplitudes, separate Friedel pairs)
   * ``--labin FP, SIGFP,FreeR_flag`` (refinement against mean amplitudes, selected by default)
 
-If the separate Friedel pairs are specified, anomalous difference density map (``FAN`` and ``PHAN``) columns will be present in the output MTZ file.
-Note that the anomalous signal is used only for the map calculation but not for the actual refinement.
+If the separate Friedel pairs are specified, anomalous difference density map (``FAN`` and ``PHAN``) columns will be present in the output MTZ file (along with ``DELFAN`` and ``PHDELAN`` when ``--wavelength`` is provided for X-ray data).
+Note that the anomalous signal is used only for the map calculation (and statistics) but not for the actual refinement.
 
 If the column for **unmerged** intensities is specified, Servalcat merges the data internally and refines against merged intensities. In the log files, the CC* statistic is also available (described below).
 An MTZ or CIF file with free flags can be specified with the ``--hklin_free`` option. A particular column for free flags in this file can be specified with the ``--labin_free`` option.
@@ -204,7 +204,7 @@ Logs and statistics
 -------------------
 
 Refinement progress is monitored by several statistics that quantify the agreement of the refined model with the experimental diffraction data as well as its quality in respect to expected geometry.
-The statistics are written in the log file ``servalcat.log`` and are also available in the JSON format ``output_prefix_stats.json``, which is updated every cycle.
+The statistics are written in the log file ``output_prefix.log`` and are also available in the JSON format ``output_prefix_stats.json``, which is updated every cycle.
 
 
 Model agreement with data
@@ -225,7 +225,7 @@ Model agreement with ideal geometry
 The geometry of the refined model is assessed against the restraint dictionary (monomer library).
 Root mean square deviations (RMSD) from expected bond lengths and angles are calculated, as well as  their Z-scores (RMSZ), which represent how many standard deviations the observed geometry deviates from the ideal values. 
 
-Importantly, various kinds of individual model geometry outliers with a Z-score greater than 5 are reported in the last cycle of refinement in ``servalcat.log`` and ``output_prefix_stats.json``. It is recommended to inspect these outliers as they can indicate where the model may need improvement.
+Importantly, various kinds of individual model geometry outliers with a Z-score greater than 5 are reported in the last cycle of refinement in ``output_prefix.log`` and ``output_prefix_stats.json``. It is recommended to inspect these outliers as they can indicate where the model may need improvement.
 
 
 Radiation sources
@@ -234,7 +234,7 @@ Radiation sources
 The radiation source is X-ray by default. Other sources are selected with the ``-s`` or ``--source`` option (neutron, electron, custom); see :doc:`source`.
 
 When performing refinement against neutron diffraction data, it is possible to refine deuterium fraction using the option ``--refine_dfrac``.
-In this case, an extra output file ``output_prefix_expanded.mmcif`` is created for the purpose of deposition to the PDB. The bond lengths and their sigmas from ``_chem_comp_bond.value_dist_nucleus`` and ``_chem_comp_bond.value_dist_nucleus_esd`` are used.
+In this case, extra output files ``output_prefix_hd_expand.mmcif`` and ``output_prefix_hd_expand.pdb`` are created for the purpose of deposition to the PDB. The bond lengths and their sigmas from ``_chem_comp_bond.value_dist_nucleus`` and ``_chem_comp_bond.value_dist_nucleus_esd`` are used.
 
 
 Small molecules
@@ -564,4 +564,5 @@ The options are listed in groups: required arguments; optional arguments with de
     Example: servalcat util tls_select --model refined.pdb --hklin data.mtz -o tlssel
 
     $ servalcat --version
-    Servalcat 0.4.123 with Python 3.9.18 (gemmi 0.7.3, scipy 1.7.3, numpy 1.19.5, pandas 1.3.5)
+    Servalcat ver. 0.4.155 (Python 3.11.4)
+    Library vers. gemmi 0.7.6-dev, scipy 1.17.1, numpy 2.4.6, pandas 3.1.1

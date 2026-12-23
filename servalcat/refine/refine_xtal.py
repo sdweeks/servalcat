@@ -72,7 +72,8 @@ def add_arguments(parser, after_required=None, hklin_required=True):
          help="ADP model; with --tls the residual B stays isotropic")
     _add(g, "--weight", type=float, metavar="W", show="auto",
          help="Weight of the data term relative to the geometry restraints (higher: looser geometry)")
-    _add(g, "--target_bond_rmsz_range", nargs=2, type=float, default=[0.5, 1.], metavar=("MIN", "MAX"),
+    _add(g, "--target_bond_rmsz_range", nargs=2, type=float, default=None, metavar=("MIN", "MAX"),
+         show="from the effective resolution",
          help="Bond rmsZ range that the automatic weight adjustment aims for")
     _add(g, "--weight_adjust_mode", choices=["default", "linear", "power", "power_linear"], default="default",
          help="How the weight is adjusted towards --target_bond_rmsz_range. default: /1.1 when the bond rmsZ is "
@@ -193,6 +194,17 @@ def parse_args(arg_list):
     add_arguments(parser)
     return parser.parse_args(arg_list)
 # parse_args()
+
+def default_target_bond_rmsz_range(d_min):
+    z_target = float(numpy.clip(1.25 - 0.30 * float(d_min), 0.50, 0.90))
+    return [round(max(0.30, z_target - 0.20), 4), round(min(1.10, z_target + 0.20), 4)]
+# default_target_bond_rmsz_range()
+
+def calc_opa_weight(n_obs, n_atoms_xyz):
+    opa = max(float(n_obs) / max(1, int(n_atoms_xyz)), 1e-3)
+    w_raw = float(numpy.exp(2.0761 - 0.3820 * numpy.log(opa)))
+    return float(numpy.clip(w_raw, 0.2, 25.0))
+# calc_opa_weight()
 
 def set_prefix(args):
     if not args.output_prefix:
@@ -373,13 +385,6 @@ def setup(args, use_tls=True):
         else:
             logger.writeln("No alternative conformations or partially occupied atoms found: no occupancy refinement")
 
-    # auto weight
-    if args.weight is None:
-        logger.writeln("Estimating weight using resolution")
-        reso = hkldata.d_min_max()[0]
-        args.weight = numpy.exp(reso * 0.9104 + 0.2162)
-        logger.writeln(" Will use weight= {:.2f}".format(args.weight))
-        
     if args.ncsr:
         ncslist = utils.restraints.prepare_ncs_restraints(st)
     else:
@@ -392,6 +397,37 @@ def setup(args, use_tls=True):
                                  refine_occ=args.refine_all_occ,
                                  refine_dfrac=args.refine_dfrac, cfg=refine_cfg,
                                  exclude_h_ll=not args.refine_h)
+
+    obs_lab = "I" if is_int else "FP"
+    reso = float(hkldata.d_min_max(labs=[obs_lab])[0])
+    if args.target_bond_rmsz_range is not None:
+        bond_rmsz_range = list(args.target_bond_rmsz_range)
+    elif args.no_weight_adjust or args.unrestrained:
+        bond_rmsz_range = default_target_bond_rmsz_range(reso)
+    else:
+        bond_rmsz_range = None
+
+    # auto weight
+    if args.weight is None:
+        logger.writeln("Estimating weight using observations-per-atom ratio")
+        n_obs = int(numpy.sum(numpy.isfinite(hkldata.df[obs_lab].to_numpy())))
+        t_x = ext.RefineParams.Type.X
+        n_atoms_ll = sum(
+            1 for idx in refine_params.param_to_atom(t_x)
+            if not refine_params.is_excluded_ll(idx, t_x)
+        )
+        if n_atoms_ll <= 0:
+            n_atoms_ll = sum(
+                1 for cra in st[0].all()
+                if args.refine_h or not cra.atom.is_hydrogen()
+            )
+        n_atoms_eff = max(1, n_atoms_ll)
+        args.weight = calc_opa_weight(n_obs, n_atoms_eff)
+        logger.writeln(
+            " n_obs= {}, n_atoms= {}, obs/atom= {:.2f} -> Will use weight= {:.2f}".format(
+                n_obs, n_atoms_eff, float(n_obs) / n_atoms_eff, args.weight
+            )
+        )
     geom = Geom(st, topo, monlib, refine_params, refine_cfg,
                 shake_rms=args.randomize, adpr_w=args.adpr_weight, occr_w=args.occr_weight, refmackwds=refmackwds,
                 unrestrained=args.unrestrained or args.jellyonly, use_nucleus=use_nucleus,
@@ -436,14 +472,42 @@ def setup(args, use_tls=True):
                  use_in_est=use_in_est, use_in_target=use_in_target,
                  twin=args.twin, twin_mlalpha=args.twin_mlalpha,
                  addends=addends, addends2=addends2, is_int=is_int,
-                 robust_func=robust_func)
+                 robust_func=robust_func, fisher=refine_cfg.fisher)
     ll.tls = tls
+    if bond_rmsz_range is None:
+        def bond_rmsz_range():
+            b_tot = gemmi.SMat33d(*ll.b_aniso.elements_pdb())
+            aniso_rem = [cra.atom.aniso.added_kI(-cra.atom.aniso.trace() / 3).elements_pdb()
+                         for m in st for cra in m.all() if cra.atom.aniso.nonzero()]
+            if aniso_rem:
+                adpdirs = utils.model.adp_constraints(st.find_spacegroup().operations(), st.cell, tr0=True)
+                if adpdirs.size > 0:
+                    med_b = numpy.median(numpy.array(aniso_rem), axis=0) * utils.model.u_to_b
+                    b_tot += gemmi.SMat33d(*adpdirs.dot(med_b).dot(adpdirs))
+            _, d_eff = utils.hkl.estimate_sigfree_effective_obs(
+                hkldata, obs_col="I" if "I" in hkldata.df else "FP", b_aniso=b_tot
+            )
+            rng = default_target_bond_rmsz_range(d_eff)
+            if d_eff > reso + 0.05:
+                logger.writeln(
+                    "Target bond rmsZ range for d_min= {:.2f} A (effective {:.2f} A): [{:.2f}, {:.2f}]".format(
+                        reso, d_eff, rng[0], rng[1]
+                    )
+                )
+            else:
+                logger.writeln(
+                    "Target bond rmsZ range for d_min= {:.2f} A: [{:.2f}, {:.2f}]".format(
+                        reso, rng[0], rng[1]
+                    )
+                )
+            return rng
     refiner = Refine(st, geom, refine_cfg, refine_params, ll=ll,
                      unrestrained=args.unrestrained, tls=tls)
     return types.SimpleNamespace(refiner=refiner, refine_cfg=refine_cfg, software_items=software_items,
                                  ll=ll, st=st, hkldata=hkldata, is_int=is_int, tls=tls, geom=geom,
                                  refine_params=refine_params, monlib=monlib, use_in_target=use_in_target,
-                                 seq_report=seq_report, occ_result=occ_result, autoseq=autoseq)
+                                 seq_report=seq_report, occ_result=occ_result, autoseq=autoseq,
+                                 bond_rmsz_range=bond_rmsz_range)
 # setup()
 
 def main(args):
@@ -454,7 +518,7 @@ def main(args):
     autoseq = ctx.autoseq
     stats = refiner.run_cycles(args.ncycle, weight=args.weight,
                                weight_adjust=not args.no_weight_adjust,
-                               weight_adjust_bond_rmsz_range=args.target_bond_rmsz_range,
+                               weight_adjust_bond_rmsz_range=ctx.bond_rmsz_range,
                                weight_adjust_mode=args.weight_adjust_mode,
                                stats_json_out=args.output_prefix + "_stats.json")
     if tls is not None:

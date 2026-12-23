@@ -1128,7 +1128,8 @@ void add_refine(nb::module_& m) {
     .def("clear_target", &Geometry::clear_target)
     .def("setup_nonbonded", &Geometry::setup_nonbonded,
          nb::arg("skip_critical_dist")=false,
-         nb::arg("repulse_undefined_angles")=true)
+         nb::arg("repulse_undefined_angles")=true,
+         nb::arg("ns")=nb::none())
     .def("setup_ncsr", &Geometry::setup_ncsr)
     .def("calc", &Geometry::calc, nb::arg("use_nucleus"), nb::arg("check_only"),
          nb::arg("wbond")=1, nb::arg("wangle")=1, nb::arg("wtors")=1,
@@ -1204,6 +1205,7 @@ void add_refine(nb::module_& m) {
          [](Geometry& self, const std::vector<gemmi::CRA> &targets,
             bool repulse_undefined_angles) {
            if (self.ener_lib == nullptr) gemmi::fail("set ener_lib");
+           self.has_hydrogen = gemmi::has_hydrogen(self.st.first_model());
            if (self.hbtypes.empty())
              self.setup_hbtypes();
            // parent to hydrogen atoms
@@ -1282,9 +1284,29 @@ void add_refine(nb::module_& m) {
     .def("fisher_diag_from_table_it92", &LL::fisher_diag_from_table<gemmi::IT92<double>>)
     .def("fisher_diag_from_table_n92", &LL::fisher_diag_from_table<gemmi::Neutron92<double>, true>)
     .def("fisher_diag_from_table_custom", &LL::fisher_diag_from_table<gemmi::CustomCoef<double>>)
+    .def("make_fisher_table_nondiag_it92", &LL::make_fisher_table_nondiag<gemmi::IT92<double>>,
+         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=2.0,
+         nb::arg("include_x_b_q")=false, nb::arg("d_max")=0.0, nb::arg("d_tol")=-1.0,
+         nb::arg("n_s")=160, nb::arg("taper")=true)
+    .def("make_fisher_table_nondiag_n92", &LL::make_fisher_table_nondiag<gemmi::Neutron92<double>, true>,
+         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=2.0,
+         nb::arg("include_x_b_q")=false, nb::arg("d_max")=0.0, nb::arg("d_tol")=-1.0,
+         nb::arg("n_s")=160, nb::arg("taper")=true)
+    .def("make_fisher_table_nondiag_custom", &LL::make_fisher_table_nondiag<gemmi::CustomCoef<double>>,
+         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=2.0,
+         nb::arg("include_x_b_q")=false, nb::arg("d_max")=0.0, nb::arg("d_tol")=-1.0,
+         nb::arg("n_s")=160, nb::arg("taper")=true)
+    .def("fisher_nondiag_from_table_it92", &LL::fisher_nondiag_from_table<gemmi::IT92<double>>,
+         nb::arg("include_x_b_q")=false, nb::arg("ns")=nb::none())
+    .def("fisher_nondiag_from_table_n92", &LL::fisher_nondiag_from_table<gemmi::Neutron92<double>, true>,
+         nb::arg("include_x_b_q")=false, nb::arg("ns")=nb::none())
+    .def("fisher_nondiag_from_table_custom", &LL::fisher_nondiag_from_table<gemmi::CustomCoef<double>>,
+         nb::arg("include_x_b_q")=false, nb::arg("ns")=nb::none())
     .def("spec_correction", &LL::spec_correction,
          nb::arg("specials"), nb::arg("alpha")=1e-3, nb::arg("use_rr")=true)
     .def_prop_ro("fisher_spmat", &LL::make_spmat)
+    .def_ro("nondiag_spmat", &LL::nondiag_spmat)
+    .def_prop_ro("d_max_active", [](const LL &self) { return self.nd_tables.d_max_active; })
     .def_ro("table_bs", &LL::table_bs)
     .def_ro("pp1", &LL::pp1)
     .def_ro("bb", &LL::bb)
@@ -1315,6 +1337,30 @@ void add_refine(nb::module_& m) {
     .def_rw("toler", &CgSolve::toler)
     .def_rw("ncycle", &CgSolve::ncycle)
     .def_rw("max_gamma_cyc", &CgSolve::max_gamma_cyc)
+    .def_rw("split_blocks", &CgSolve::split_blocks)
+    .def_rw("use_ssor", &CgSolve::use_ssor)
+    .def_rw("ssor_omega", &CgSolve::ssor_omega)
+    .def_prop_ro("stats", [](const CgSolve &self) {
+      nb::dict d;
+      d["gamma_in"] = self.stats.gamma_in;
+      d["gamma_out"] = self.stats.gamma_out;
+      d["n_gamma_cycles"] = self.stats.n_gamma_cycles;
+      d["n_iter_total"] = self.stats.n_iter_total;
+      d["n_iter_last"] = self.stats.n_iter_last;
+      d["n_iter_equiv"] = self.stats.n_iter_equiv;
+      d["n_blocks"] = self.stats.n_blocks;
+      d["block_iters"] = self.stats.block_iters;
+      d["block_names"] = self.stats.block_names;
+      d["n_neg_curv"] = self.stats.n_neg_curv;
+      d["n_diverge"] = self.stats.n_diverge;
+      d["converged"] = self.stats.converged;
+      d["n_params"] = self.stats.n_params;
+      d["nnz_geom"] = self.stats.nnz_geom;
+      d["nnz_ll"] = self.stats.nnz_ll;
+      d["nnz_ll_nondiag"] = self.stats.nnz_ll_nondiag;
+      d["nnz_all"] = self.stats.nnz_all;
+      return d;
+    })
     ;
 
   m.def("smooth_gauss", [](np_array<const double> bin_centers, np_array<const double, 2> bin_values,
@@ -1338,17 +1384,20 @@ void add_refine(nb::module_& m) {
     for (int i = 0; i < n_par; ++i) smoothed[i].resize(n);
     for (int i = 0; i < n; ++i) {
       const double s_i = s_(0) + s_step * (i + 0.5);
+      double dx0 = sq(s_i - bin_cen_(0)) / krn2;
+      for (size_t j = 1; j < n_bin; ++j)
+        dx0 = std::min(dx0, sq(s_i - bin_cen_(j)) / krn2);
       double an = 0.;
-      for (int j = 0; j < n_bin; ++j) {
-        double dx = sq(s_i - bin_cen_(j)) / krn2;
-        if (dx > 30) continue; // skip small contribution
-        double expdx = std::exp(-dx);
+      for (size_t j = 0; j < n_bin; ++j) {
+        const double dx = sq(s_i - bin_cen_(j)) / krn2 - dx0;
+        if (dx > 60) continue; // skip small contribution
+        const double expdx = std::exp(-dx);
         an += expdx;
-        for (int k = 0; k < n_par; ++k)
+        for (size_t k = 0; k < n_par; ++k)
           smoothed[k][i] += expdx * bin_val_(j, k);
       }
-      for (int k = 0; k < n_par; ++k)
-        smoothed[k][i] /= an; // FIXME an may be zero
+      for (size_t k = 0; k < n_par; ++k)
+        smoothed[k][i] /= an;
     }
 
     // apply to array with the nearest neighbour
